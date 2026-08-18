@@ -178,6 +178,8 @@ class DDIMSampler(object):
                                       weight_map=weight_map,**kwargs
                                       )
             img, pred_x0 = outs
+            if torch.isnan(img).any() or torch.isinf(img).any():
+                print(f"⚠️ 在第{i}步(timestep={step})检测到NaN/Inf! img异常")
             if callback: callback(i)
             if img_callback: img_callback(pred_x0, i)
 

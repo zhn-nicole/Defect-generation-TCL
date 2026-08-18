@@ -1,0 +1,21 @@
+# Archived negative-result experiment. Do not merge for the current baseline.
+model:
+  base_learning_rate: 5.0e-4
+  params:
+    embedding_reg_weight: 2.0e-6
+    relative_color_ab_weight: 0.02
+    relative_color_l_weight: 0.005
+    relative_color_max_t: 399
+    relative_color_context_pixels: 12
+
+data:
+  params:
+    batch_size: 2
+
+lightning:
+  modelcheckpoint:
+    params:
+      every_n_train_steps: 1000
+  trainer:
+    max_steps: 1000
+    accumulate_grad_batches: 2

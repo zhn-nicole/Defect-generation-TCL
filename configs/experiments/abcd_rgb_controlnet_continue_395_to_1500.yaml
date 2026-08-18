@@ -1,0 +1,48 @@
+model:
+  base_learning_rate: 1.0e-4
+  params:
+    embedding_reg_weight: 0.0
+    attention_lora_rank: 4
+    attention_lora_alpha: 4.0
+    attention_lora_lr: 1.0e-5
+    rgb_control_lr: 1.0e-4
+    training_step_offset: 395
+    personalization_config:
+      params:
+        num_vectors_per_token: 8
+        progressive_words: false
+        lightweight_spatial_encoder: false
+    unet_config:
+      params:
+        rgb_control_enabled: true
+        rgb_control_in_channels: 5
+        rgb_control_base_channels: 64
+        rgb_control_scales: [1.0, 0.75, 0.5, 0.25]
+        rgb_control_gate_dilation: 1
+
+data:
+  params:
+    train:
+      params:
+        native_patch: true
+        adaptive_crop_sizes: [64, 128, 256]
+        adaptive_crop_bbox_thresholds: [16, 48]
+        max_mask_bbox_side: 128
+    validation:
+      params:
+        native_patch: true
+        adaptive_crop_sizes: [64, 128, 256]
+        adaptive_crop_bbox_thresholds: [16, 48]
+        max_mask_bbox_side: 128
+
+lightning:
+  modelcheckpoint:
+    params:
+      every_n_train_steps: 500
+  callbacks:
+    image_logger:
+      params:
+        disabled: true
+  trainer:
+    max_steps: 1105
+    precision: 16

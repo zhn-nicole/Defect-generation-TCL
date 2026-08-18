@@ -20,6 +20,38 @@ from ldm.modules.diffusionmodules.util import (
 from ldm.modules.attention import SpatialTransformer
 
 
+class LatentRGBControlEncoder(nn.Module):
+    """Lightweight spatial controller for a VAE latent plus a binary mask."""
+
+    def __init__(self, in_channels, base_channels, channel_mult):
+        super().__init__()
+        channels = [base_channels * mult for mult in channel_mult]
+        self.channels = channels
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, channels[0], 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(channels[0], channels[0], 3, padding=1),
+            nn.SiLU(),
+        )
+        self.down_blocks = nn.ModuleList()
+        for in_ch, out_ch in zip(channels[:-1], channels[1:]):
+            self.down_blocks.append(nn.Sequential(
+                nn.Conv2d(in_ch, out_ch, 3, stride=2, padding=1),
+                nn.SiLU(),
+                nn.Conv2d(out_ch, out_ch, 3, padding=1),
+                nn.SiLU(),
+            ))
+
+    def forward(self, control_cond):
+        features = []
+        h = self.stem(control_cond)
+        features.append(h)
+        for block in self.down_blocks:
+            h = block(h)
+            features.append(h)
+        return features
+
+
 # dummy replace
 def convert_module_to_f16(x):
     pass
@@ -466,7 +498,12 @@ class UNetModel(nn.Module):
         context_dim=None,                 # custom transformer support
         n_embed=None,                     # custom support for prediction of discrete ids into codebook of first stage vq model
         legacy=True,
-            attention_mask=False
+        attention_mask=False,
+        rgb_control_enabled=False,
+        rgb_control_in_channels=5,
+        rgb_control_base_channels=64,
+        rgb_control_scales=(1.0, 0.75, 0.5, 0.25),
+        rgb_control_gate_dilation=1,
     ):
         super().__init__()
         self.attention_mask=False
@@ -504,6 +541,18 @@ class UNetModel(nn.Module):
         self.num_head_channels = num_head_channels
         self.num_heads_upsample = num_heads_upsample
         self.predict_codebook_ids = n_embed is not None
+        self.rgb_control_enabled = bool(rgb_control_enabled)
+        self.rgb_control_scales = tuple(float(value) for value in rgb_control_scales)
+        self.rgb_control_gate_dilation = int(rgb_control_gate_dilation)
+        if len(self.rgb_control_scales) != len(channel_mult):
+            raise ValueError(
+                "rgb_control_scales must match channel_mult: "
+                f"{self.rgb_control_scales} vs {channel_mult}"
+            )
+        if self.rgb_control_enabled:
+            self.rgb_control_encoder = LatentRGBControlEncoder(
+                int(rgb_control_in_channels), int(rgb_control_base_channels), channel_mult
+            )
 
         time_embed_dim = model_channels * 4
         self.time_embed = nn.Sequential(
@@ -624,8 +673,14 @@ class UNetModel(nn.Module):
             ),
         )
         self._feature_size += ch
+        if self.rgb_control_enabled:
+            self.rgb_control_middle = zero_module(conv_nd(
+                dims, self.rgb_control_encoder.channels[-1], ch, 1
+            ))
 
         self.output_blocks = nn.ModuleList([])
+        self.rgb_control_outputs = nn.ModuleList([])
+        self.rgb_control_output_levels = []
         for level, mult in list(enumerate(channel_mult))[::-1]:
             for i in range(num_res_blocks + 1):
                 ich = input_block_chans.pop()
@@ -679,6 +734,11 @@ class UNetModel(nn.Module):
                     )
                     ds //= 2
                 self.output_blocks.append(TimestepEmbedSequential(*layers))
+                if self.rgb_control_enabled:
+                    self.rgb_control_outputs.append(zero_module(conv_nd(
+                        dims, self.rgb_control_encoder.channels[level], ch, 1
+                    )))
+                    self.rgb_control_output_levels.append(level)
                 self._feature_size += ch
 
         self.out = nn.Sequential(
@@ -709,7 +769,36 @@ class UNetModel(nn.Module):
         self.middle_block.apply(convert_module_to_f32)
         self.output_blocks.apply(convert_module_to_f32)
 
-    def forward(self, x, timesteps=None, context=None, y=None,**kwargs):
+    def rgb_control_parameters(self):
+        if not self.rgb_control_enabled:
+            return []
+        return list(self.rgb_control_encoder.parameters()) + \
+            list(self.rgb_control_middle.parameters()) + \
+            list(self.rgb_control_outputs.parameters())
+
+    def rgb_control_state_dict(self):
+        if not self.rgb_control_enabled:
+            return {}
+        prefixes = (
+            "rgb_control_encoder.",
+            "rgb_control_middle.",
+            "rgb_control_outputs.",
+        )
+        return {
+            name: value
+            for name, value in self.state_dict().items()
+            if name.startswith(prefixes)
+        }
+
+    def _control_gate(self, control_cond, size, dtype):
+        gate = F.interpolate(control_cond[:, -1:], size=size, mode="nearest")
+        if self.rgb_control_gate_dilation > 0:
+            kernel = self.rgb_control_gate_dilation * 2 + 1
+            gate = F.max_pool2d(gate, kernel_size=kernel, stride=1,
+                                padding=self.rgb_control_gate_dilation)
+        return gate.to(dtype)
+
+    def forward(self, x, timesteps=None, context=None, y=None, control_cond=None, **kwargs):
         """
         Apply the model to an input batch.
         :param x: an [N x C x ...] Tensor of inputs.
@@ -731,13 +820,30 @@ class UNetModel(nn.Module):
             emb = emb + self.label_emb(y)
 
         h = x.type(self.dtype)
+        control_features = None
+        if self.rgb_control_enabled and control_cond is not None:
+            control_cond = control_cond.to(device=x.device, dtype=self.dtype)
+            control_features = self.rgb_control_encoder(control_cond)
         for module in self.input_blocks:
             h = module(h, emb, context,**kwargs)
             hs.append(h)
         h = self.middle_block(h, emb, context,**kwargs)
-        for module in self.output_blocks:
+        if control_features is not None:
+            middle_feature = control_features[-1]
+            middle_gate = self._control_gate(control_cond, h.shape[-2:], h.dtype)
+            h = h + self.rgb_control_scales[-1] * middle_gate * self.rgb_control_middle(middle_feature)
+        for block_index, module in enumerate(self.output_blocks):
             h = th.cat([h, hs.pop()], dim=1)
             h = module(h, emb, context,**kwargs)
+            if control_features is not None:
+                level = self.rgb_control_output_levels[block_index]
+                feature = control_features[level]
+                if feature.shape[-2:] != h.shape[-2:]:
+                    feature = F.interpolate(feature, size=h.shape[-2:], mode="bilinear",
+                                            align_corners=False)
+                gate = self._control_gate(control_cond, h.shape[-2:], h.dtype)
+                residual = self.rgb_control_outputs[block_index](feature)
+                h = h + self.rgb_control_scales[level] * gate * residual
         h = h.type(x.dtype)
         if self.predict_codebook_ids:
             return self.id_predictor(h)
@@ -961,4 +1067,3 @@ class EncoderUNetModel(nn.Module):
         else:
             h = h.type(x.dtype)
             return self.out(h)
-
