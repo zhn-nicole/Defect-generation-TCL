@@ -1,0 +1,50 @@
+# ABCD-generation native-patch training profile.
+# Merge after txt2img-1p4B-finetune-encoder+embedding.yaml.
+
+model:
+  # Keep --scale_lr False so this is also the actual optimizer base LR.
+  base_learning_rate: 5.0e-4
+  params:
+    embedding_reg_weight: 2.0e-6
+    mask_downsample_mode: hybrid_maxpool
+    mask_downsample_threshold: 0.5
+    spatial_condition_mode: masked_image
+    spatial_mask_fill: 1.0
+    personalization_config:
+      params:
+        num_vectors_per_token: 8
+        progressive_words: false
+        lightweight_spatial_encoder: false
+
+data:
+  params:
+    batch_size: 4
+    num_workers: 2
+    train:
+      params:
+        size: 256
+        repeats: 1
+        native_patch: true
+        use_all_anomalies: true
+    validation:
+      params:
+        size: 256
+        repeats: 1
+        native_patch: true
+
+lightning:
+  modelcheckpoint:
+    params:
+      every_n_train_steps: 1000
+  callbacks:
+    image_logger:
+      params:
+        batch_frequency: 500
+        max_images: 8
+        increase_log_steps: false
+  trainer:
+    gpus: "0,"
+    precision: 32
+    accumulate_grad_batches: 1
+    benchmark: true
+    max_steps: 1500

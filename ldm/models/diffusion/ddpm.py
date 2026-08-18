@@ -9,6 +9,7 @@ https://github.com/CompVis/taming-transformers
 import torch
 from torchvision import transforms
 import torch.nn as nn
+import torch.nn.functional as F
 import os
 import numpy as np
 import pytorch_lightning as pl
@@ -76,6 +77,8 @@ class DDPM(pl.LightningModule):
                  use_positional_encodings=False,
                  learn_logvar=False,
                  logvar_init=0.,
+                 mask_downsample_mode="interpolate",
+                 mask_downsample_threshold=0.5,
                  ):
         super().__init__()
         assert parameterization in ["eps", "x0"], 'currently only supporting "eps" and "x0"'
@@ -103,6 +106,13 @@ class DDPM(pl.LightningModule):
         self.original_elbo_weight = original_elbo_weight
         self.l_simple_weight = l_simple_weight
         self.embedding_reg_weight = embedding_reg_weight
+        self.mask_downsample_mode = mask_downsample_mode
+        self.mask_downsample_threshold = float(mask_downsample_threshold)
+        if self.mask_downsample_mode not in {"interpolate", "hybrid_maxpool"}:
+            raise ValueError(
+                "mask_downsample_mode must be 'interpolate' or "
+                f"'hybrid_maxpool', got {self.mask_downsample_mode!r}"
+            )
 
         self.unfreeze_model = unfreeze_model
         self.model_lr = model_lr
@@ -444,10 +454,14 @@ class LatentDiffusion(DDPM):
                  conditioning_key=None,
                  scale_factor=1.0,
                  scale_by_std=False,
+                 spatial_condition_mode="mask",
+                 spatial_mask_fill=1.0,
                  *args, **kwargs):
         self.data_enhance=None
         self.spatial_encoder=False
         self.spatial_encoder_and_embedding=False
+        self.spatial_condition_mode = spatial_condition_mode
+        self.spatial_mask_fill = float(spatial_mask_fill)
         self.test_dataset=False
         self.attention_mask=False
         self.log_loss=False
@@ -502,14 +516,48 @@ class LatentDiffusion(DDPM):
         self.resize256=transforms.Resize((256,256))
         for param in self.embedding_manager.embedding_parameters():
             param.requires_grad = True
+    def build_spatial_condition(self, x, mask):
+        """Build the image fed to the spatial encoder.
+
+        Legacy AnomalyDiffusion used only the binary mask as spatial condition.
+        For PCB defect synthesis this is often too weak: the encoder knows the
+        defect location but not the local circuit/background structure.  The
+        `masked_image` mode keeps normal context outside the mask and hides the
+        defect area with a constant fill value, so training and inference can
+        condition on comparable background structure without leaking the true
+        training defect pixels.
+        """
+        mode = getattr(self, "spatial_condition_mode", "mask")
+        mask = mask.clamp(0, 1)
+        if mode == "mask":
+            return mask.clone()
+
+        image_01 = ((x.float() + 1.0) / 2.0).clamp(0, 1)
+        if mode == "masked_image":
+            fill = torch.full_like(image_01, float(getattr(self, "spatial_mask_fill", 1.0)))
+            return image_01 * (1.0 - mask) + fill * mask
+        if mode == "context_only":
+            return image_01 * (1.0 - mask)
+        if mode == "full_image":
+            return image_01
+        raise ValueError(f"Unknown spatial_condition_mode: {mode}")
+
     def prepare_spatial_encoder(self,optimze_together=False,data_enhance=False,l=4):
         if optimze_together:
             self.spatial_encoder_and_embedding=True
             self.spatial_encoder =True
         self.embedding_manager.prepare_spatial_encoder(l)
+        print(f"Spatial encoder condition mode: {self.spatial_condition_mode}")
         if data_enhance:
             from utils import random_transform
             self.data_enhance=random_transform()
+
+    def enable_low_vram(self):
+        """Store frozen diffusion components in fp16 while trainable adapters stay fp32."""
+        self.first_stage_model.half()
+        self.cond_stage_model.half()
+        self.model.half()
+        self.embedding_manager.float()
     def prepare_test_dataset(self,sample_name,anomaly_name):
         self.sample_name = sample_name
         self.anomaly_name=anomaly_name
@@ -521,7 +569,7 @@ class LatentDiffusion(DDPM):
 
     @rank_zero_only
     @torch.no_grad()
-    def on_train_batch_start(self, batch, batch_idx, dataloader_idx):
+    def on_train_batch_start(self, batch, batch_idx, dataloader_idx=0):
         # only for very first batch
         if self.scale_by_std and self.current_epoch == 0 and self.global_step == 0 and batch_idx == 0 and not self.restarted_from_ckpt:
             assert self.scale_factor == 1., 'rather not use custom rescaling and std-rescaling simultaneously'
@@ -727,7 +775,8 @@ class LatentDiffusion(DDPM):
             mask = mask[:bs]
             #mask.requires_grad = False
             mask = mask.to(self.device)
-            mask = mask.squeeze()
+            if mask.ndim == 4 and mask.shape[1] == 1:
+                mask = mask[:, 0]
         masked_img = None
         if self.spatial_encoder_and_embedding:
             tmp_mask = mask.unsqueeze(1).clone()
@@ -740,7 +789,7 @@ class LatentDiffusion(DDPM):
             x=self.resize256(x)
             tmp_mask=self.resize256(tmp_mask)
             total_dict['mask'] = tmp_mask
-            masked_img = tmp_mask.clone()
+            masked_img = self.build_spatial_condition(x, tmp_mask)
             total_dict['mask_cond'] = masked_img
 
             # masked_img = (x + 1) / 2 * tmp_mask + torch.zeros_like(x) * (1 - tmp_mask)
@@ -1160,15 +1209,42 @@ class LatentDiffusion(DDPM):
         kl_prior = normal_kl(mean1=qt_mean, logvar1=qt_log_variance, mean2=0.0, logvar2=0.0)
         return mean_flat(kl_prior) / np.log(2.0)
 
+    def _downsample_mask(self, mask, target_size):
+        """Resize a binary mask while optionally retaining tiny candidates.
+
+        Bilinear interpolation preserves the coarse mask contour. Adaptive
+        max-pooling preserves any positive source pixel falling into a latent
+        grid cell. Taking their maximum provides a conservative candidate mask
+        for small defects before thresholding.
+        """
+        if mask is None:
+            return None
+        restore_channel = False
+        if mask.ndim == 3:
+            mask = mask.unsqueeze(1)
+            restore_channel = True
+        if mask.ndim != 4:
+            raise ValueError(f"Expected a BxCxHxW mask, got shape {tuple(mask.shape)}")
+
+        mask = mask.float()
+        interpolated = F.interpolate(
+            mask,
+            size=target_size,
+            mode="bilinear",
+            align_corners=False,
+        )
+        if self.mask_downsample_mode == "hybrid_maxpool":
+            pooled = F.adaptive_max_pool2d(mask, output_size=target_size)
+            resized = torch.maximum(interpolated, pooled)
+        else:
+            resized = interpolated
+        resized = (resized >= self.mask_downsample_threshold).to(mask.dtype)
+        return resized[:, 0] if restore_channel else resized
+
     def p_losses(self, x_start, cond, t,mask=None, noise=None):
         noise = default(noise, lambda: torch.randn_like(x_start))
         if mask is not None:
-            #mask=mask.unsqueeze(1)
-            reisze_32=transforms.Resize((32,32))
-            mask=reisze_32(mask)
-            mask[mask < 0.5] = 0
-            mask[mask >= 0.5] = 1
-            #mask=1-mask
+            mask = self._downsample_mask(mask, x_start.shape[-2:])
         #print(mask,mask.mean())
         #x_start=torch.zeros_like(x_start)*mask+(1-mask)*x_start
         x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise)
@@ -1434,11 +1510,7 @@ class LatentDiffusion(DDPM):
         if 'mask' in total_dict:
             mask=total_dict['mask']
             log["mask"] = mask
-            reisze_32=transforms.Resize((32,32))
-            mask=reisze_32(mask)
-            mask[mask < 0.5] = 0
-            mask[mask >= 0.5] = 1
-            #mask=1-mask
+            mask = self._downsample_mask(mask, z.shape[-2:])
         N = min(x.shape[0], N)
         n_row = min(x.shape[0], n_row)
         log["inputs"] = x
@@ -1570,11 +1642,11 @@ class LatentDiffusion(DDPM):
     def configure_optimizers(self):
         lr = self.learning_rate
         if self.spatial_encoder_and_embedding:
-            # params = [{'params': self.embedding_manager.embedding_parameters(), 'lr': lr},
-            #                {'params': self.embedding_manager.spatial_encoder_model.parameters(), 'lr': 1}]
-            params = list(self.embedding_manager.embedding_parameters())
-            params += list(self.embedding_manager.spatial_encoder_model.parameters())
-            opt = torch.optim.Adam(params,lr=lr)
+            params = [
+                {'params': list(self.embedding_manager.embedding_parameters()), 'lr': lr},
+                {'params': list(self.embedding_manager.spatial_encoder_model.parameters()), 'lr': lr * 0.02},
+            ]
+            opt = torch.optim.Adam(params, lr=lr)
             return opt
         if self.spatial_encoder:
             params=list(self.embedding_manager.spatial_encoder_model.parameters())

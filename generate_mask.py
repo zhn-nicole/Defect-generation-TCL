@@ -13,11 +13,12 @@ from torchvision.utils import save_image
 from ldm.data.personalized import Personalized_mvtec_mask
 def load_model_from_config(config, ckpt, verbose=False):
     print(f"Loading model from {ckpt}")
-    pl_sd = torch.load(ckpt, map_location="cpu")
+    pl_sd = torch.load(ckpt, map_location="cpu", weights_only=True, mmap=True)
     sd = pl_sd["state_dict"]
-    config.model.params.ckpt_path = ckpt
+    config.model.params.pop("ckpt_path", None)
     model = instantiate_from_config(config.model)
-    m, u = model.load_state_dict(sd, strict=False)
+    m, u = model.load_state_dict(sd, strict=False, assign=True)
+    del sd, pl_sd
     if len(m) > 0 and verbose:
         print("missing keys:")
         print(m)
@@ -100,11 +101,14 @@ if __name__ == "__main__":
         required=True,
         help="whether use ht encoder",
     )
+    parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--num_samples", type=int, default=500)
 
     opt = parser.parse_args()
     config = OmegaConf.load("configs/latent-diffusion/txt2img-1p4B-finetune.yaml")
     actual_resume = './models/ldm/text2img-large/model.ckpt'
     model = load_model_from_config(config, actual_resume)
+    model.enable_low_vram()
     sample_name=opt.sample_name
     anomaly_name=opt.anomaly_name
     model.embedding_manager.load('logs/mask-checkpoints/%s-%s/checkpoints/embeddings.pt'%(sample_name,anomaly_name))
@@ -113,16 +117,21 @@ if __name__ == "__main__":
     sampler = DDIMSampler(model)
     cnt=0
     dataset = Personalized_mvtec_mask(opt.data_root, sample_name, anomaly_name,repeats=10000)
-    dataloader = DataLoader(dataset, batch_size=8, shuffle=False, drop_last=True)
+    dataloader = DataLoader(dataset, batch_size=opt.batch_size, shuffle=False, drop_last=True, num_workers=0)
     save_dir='generated_mask/%s/%s'%(sample_name,anomaly_name)
     os.makedirs(save_dir,exist_ok=True)
     with torch.no_grad():
         for i in range(1000):
             for idx, batch in enumerate(dataloader):
-                if cnt>500:
+                if cnt >= opt.num_samples:
                     exit()
                 with model.ema_scope():
-                    images=model.log_images(batch,sample=True,inpaint=False,unconditional_only=True,ddim_steps=100)
+                    with torch.autocast(
+                        device_type="cuda",
+                        dtype=torch.float16,
+                        enabled=device.type == "cuda",
+                    ):
+                        images=model.log_images(batch,sample=True,inpaint=False,unconditional_only=True,ddim_steps=100)
                     masks=images['samples_scaled']
                     for idx2,mask in enumerate(masks):
                         mask=mask.mean(0).unsqueeze(0)
@@ -131,3 +140,5 @@ if __name__ == "__main__":
                         if flag:
                             save_image(mask,os.path.join(save_dir,'%d.jpg'%cnt))
                             cnt+=1
+                            if cnt >= opt.num_samples:
+                                break

@@ -1,0 +1,51 @@
+# RTX 4090 (24 GB) improved native-patch configuration.
+# A defect-centred 256x256 crop is learned at native resolution and is pasted
+# back into the original 554x522 image during generation.
+# Merge after txt2img-1p4B-finetune-encoder+embedding.yaml.
+
+model:
+  base_learning_rate: 5.0e-4
+  params:
+    # Condition the spatial encoder on local PCB context instead of only on a
+    # binary mask.  The defect area is hidden with a constant fill value, while
+    # the surrounding native 256x256 patch structure remains visible.
+    spatial_condition_mode: masked_image
+    spatial_mask_fill: 1.0
+    personalization_config:
+      params:
+        num_vectors_per_token: 8
+        progressive_words: false
+        lightweight_spatial_encoder: false
+
+data:
+  params:
+    batch_size: 4
+    num_workers: 2
+    train:
+      params:
+        size: 256
+        repeats: 1
+        native_patch: true
+        use_all_anomalies: true
+    validation:
+      params:
+        size: 256
+        repeats: 1
+        native_patch: true
+
+lightning:
+  modelcheckpoint:
+    params:
+      every_n_train_steps: 1000
+  callbacks:
+    image_logger:
+      params:
+        batch_frequency: 500
+        max_images: 8
+        increase_log_steps: false
+  trainer:
+    gpus: "0,"
+    precision: 32
+    accumulate_grad_batches: 1
+    benchmark: true
+    max_steps: 1500

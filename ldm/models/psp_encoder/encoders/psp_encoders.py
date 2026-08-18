@@ -1,11 +1,30 @@
 import numpy as np
+import math
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.nn import Linear, Conv2d, BatchNorm2d, PReLU, Sequential, Module
 
 from .helpers import get_blocks, Flatten, bottleneck_IR, bottleneck_IR_SE
-from ..stylegan2.model import EqualLinear
+
+
+class EqualLinear(nn.Module):
+    """StyleGAN2 equalized linear layer without custom CUDA extensions."""
+
+    def __init__(self, in_dim, out_dim, bias=True, bias_init=0, lr_mul=1, activation=None):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(out_dim, in_dim).div_(lr_mul))
+        self.bias = nn.Parameter(torch.zeros(out_dim).fill_(bias_init)) if bias else None
+        self.activation = activation
+        self.scale = (1 / math.sqrt(in_dim)) * lr_mul
+        self.lr_mul = lr_mul
+
+    def forward(self, x):
+        bias = self.bias * self.lr_mul if self.bias is not None else None
+        out = F.linear(x, self.weight * self.scale, bias=bias)
+        if self.activation:
+            out = F.leaky_relu(out, negative_slope=0.2) * math.sqrt(2)
+        return out
 
 
 
@@ -104,6 +123,66 @@ class GradualStyleEncoder(Module):
 
         out = torch.stack(latents, dim=1)
         return out
+
+
+class LightweightSpatialEncoder(Module):
+    """Memory-conscious mask encoder for single-GPU anomaly training."""
+
+    def __init__(self, num_layers=50, mode='ir', text_num=4):
+        super().__init__()
+        assert num_layers in [50, 100, 152]
+        assert mode in ['ir', 'ir_se']
+        unit_module = bottleneck_IR if mode == 'ir' else bottleneck_IR_SE
+
+        self.text_num = text_num
+        self.input_layer = Sequential(
+            Conv2d(3, 64, (3, 3), 1, 1, bias=False),
+            BatchNorm2d(64),
+            PReLU(64),
+        )
+        modules = []
+        for block in get_blocks(num_layers):
+            for bottleneck in block:
+                modules.append(unit_module(
+                    bottleneck.in_channel,
+                    bottleneck.depth,
+                    bottleneck.stride,
+                ))
+        self.body = Sequential(*modules)
+        self.latlayer1 = nn.Conv2d(256, 512, kernel_size=1)
+        self.latlayer2 = nn.Conv2d(128, 512, kernel_size=1)
+        self.token_head = nn.Sequential(
+            nn.Conv2d(512, 256, kernel_size=3, stride=2, padding=1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(256, 128, kernel_size=3, stride=2, padding=1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.AdaptiveAvgPool2d((4, 4)),
+            nn.Flatten(),
+        )
+        self.to_tokens = EqualLinear(128 * 4 * 4, text_num * 1280)
+
+    @staticmethod
+    def _upsample_add(x, y):
+        return F.interpolate(x, size=y.shape[-2:], mode='bilinear', align_corners=True) + y
+
+    def forward(self, x):
+        x = x * 2 - 1
+        if x.size(1) == 1:
+            x = x.repeat(1, 3, 1, 1)
+        x = self.input_layer(x)
+        modulelist = list(self.body._modules.values())
+        for i, layer in enumerate(modulelist):
+            x = layer(x)
+            if i == 6:
+                c1 = x
+            elif i == 20:
+                c2 = x
+            elif i == 23:
+                c3 = x
+        p2 = self._upsample_add(c3, self.latlayer1(c2))
+        p1 = self._upsample_add(p2, self.latlayer2(c1))
+        tokens = self.to_tokens(self.token_head(p1))
+        return tokens.view(tokens.shape[0], self.text_num, 1280)
 
 
 class BackboneEncoderUsingLastLayerIntoW(Module):

@@ -24,11 +24,12 @@ from ldm.util import instantiate_from_config
 
 def load_model_from_config(config, ckpt, verbose=False):
     print(f"Loading model from {ckpt}")
-    pl_sd = torch.load(ckpt, map_location="cpu")
+    pl_sd = torch.load(ckpt, map_location="cpu", weights_only=True, mmap=True)
     sd = pl_sd["state_dict"]
-    config.model.params.ckpt_path = ckpt
+    config.model.params.pop("ckpt_path", None)
     model = instantiate_from_config(config.model)
-    m, u = model.load_state_dict(sd, strict=False)
+    m, u = model.load_state_dict(sd, strict=False, assign=True)
+    del sd, pl_sd
     if len(m) > 0 and verbose:
         print("missing keys:")
         print(m)
@@ -95,6 +96,11 @@ def get_parser(**parser_kwargs):
         "--spatial_encoder",
         action="store_true",default=False,
         help="whether use ht encoder",
+    )
+    parser.add_argument(
+        "--low_vram",
+        action="store_true", default=False,
+        help="Keep frozen LDM components in fp16 for 8 GB GPUs",
     )
     parser.add_argument(
         "-n",
@@ -218,6 +224,8 @@ def get_parser(**parser_kwargs):
     parser.add_argument("--mvtec_path",
                         type=str,
                         help="Path to mvtec")
+    parser.add_argument("--max_steps_override", type=int, default=5000,
+                        help="Mask textual-inversion training steps")
     return parser
 
 
@@ -352,7 +360,7 @@ class SetupCallback(Callback):
             ckpt_path = os.path.join(self.ckptdir, "last.ckpt")
             trainer.save_checkpoint(ckpt_path)
 
-    def on_pretrain_routine_start(self, trainer, pl_module):
+    def on_fit_start(self, trainer, pl_module):
         if trainer.global_rank == 0:
             # Create logdirs and save configs
             os.makedirs(self.logdir, exist_ok=True)
@@ -393,7 +401,7 @@ class ImageLogger(Callback):
         self.batch_freq = batch_frequency
         self.max_images = max_images
         self.logger_log_images = {
-            pl.loggers.TestTubeLogger: self._testtube,
+            pl.loggers.TensorBoardLogger: self._testtube,
         }
         self.save_dir=None
         self.test_dataset=test_dataset
@@ -458,7 +466,12 @@ class ImageLogger(Callback):
                 pl_module.eval()
 
             with torch.no_grad():
-                images = pl_module.log_images(batch, split=split, **self.log_images_kwargs)
+                with torch.autocast(
+                    device_type="cuda",
+                    dtype=torch.float16,
+                    enabled=pl_module.device.type == "cuda",
+                ):
+                    images = pl_module.log_images(batch, split=split, **self.log_images_kwargs)
 
             for k in images:
                 N = min(images[k].shape[0], self.max_images)
@@ -488,11 +501,11 @@ class ImageLogger(Callback):
             return True
         return False
 
-    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx):
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
         if not self.disabled and (pl_module.global_step > 0 or self.log_first_step):
             self.log_img(pl_module, batch, batch_idx, split="train")
 
-    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx):#每个epoch validate一次
+    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):#每个epoch validate一次
         if self.test_dataset:
             return
         if not self.disabled and pl_module.global_step > 0:
@@ -506,13 +519,13 @@ class CUDACallback(Callback):
     # see https://github.com/SeanNaren/minGPT/blob/master/mingpt/callback.py
     def on_train_epoch_start(self, trainer, pl_module):
         # Reset the memory use counter
-        torch.cuda.reset_peak_memory_stats(trainer.root_gpu)
-        torch.cuda.synchronize(trainer.root_gpu)
+        torch.cuda.reset_peak_memory_stats(trainer.strategy.root_device)
+        torch.cuda.synchronize(trainer.strategy.root_device)
         self.start_time = time.time()
 
     def on_train_epoch_end(self, trainer, pl_module):
-        torch.cuda.synchronize(trainer.root_gpu)
-        max_memory = torch.cuda.max_memory_allocated(trainer.root_gpu) / 2 ** 20
+        torch.cuda.synchronize(trainer.strategy.root_device)
+        max_memory = torch.cuda.max_memory_allocated(trainer.strategy.root_device) / 2 ** 20
         epoch_time = time.time() - self.start_time
 
         try:
@@ -652,12 +665,10 @@ if __name__ == "__main__":
         lightning_config = config.pop("lightning", OmegaConf.create())
         # merge trainer cli with config
         trainer_config = lightning_config.get("trainer", OmegaConf.create())
-        # default to ddp
-        trainer_config["accelerator"] = "ddp"
         for k in nondefault_trainer_args(opt):
             trainer_config[k] = getattr(opt, k)
         if not "gpus" in trainer_config:
-            del trainer_config["accelerator"]
+            trainer_config.pop("accelerator", None)
             cpu = True
         else:
             gpuinfo = trainer_config["gpus"]
@@ -680,6 +691,8 @@ if __name__ == "__main__":
             model = load_model_from_config(config, opt.actual_resume)
         else:
             model = instantiate_from_config(config.model)
+        if opt.low_vram:
+            model.enable_low_vram()
         if opt.spatial_encoder_embedding:
             model.prepare_spatial_encoder(optimze_together=True,data_enhance=opt.data_enhance)
         elif opt.spatial_encoder:
@@ -705,15 +718,15 @@ if __name__ == "__main__":
                     "id": nowname,
                 }
             },
-            "testtube": {
-                "target": "pytorch_lightning.loggers.TestTubeLogger",
+            "tensorboard": {
+                "target": "pytorch_lightning.loggers.TensorBoardLogger",
                 "params": {
                     "name": "testtube",
                     "save_dir": logdir,
                 }
             },
         }
-        default_logger_cfg = default_logger_cfgs["testtube"]
+        default_logger_cfg = default_logger_cfgs["tensorboard"]
         if "logger" in lightning_config:
             logger_cfg = lightning_config.logger
         else:
@@ -815,7 +828,7 @@ if __name__ == "__main__":
             callbacks_cfg.ignore_keys_callback.params['ckpt_path'] = trainer_opt.resume_from_checkpoint
         elif 'ignore_keys_callback' in callbacks_cfg:
             del callbacks_cfg['ignore_keys_callback']
-        trainer_opt.max_steps=30001
+        trainer_opt.max_steps = opt.max_steps_override
         trainer_kwargs["callbacks"] = [instantiate_from_config(callbacks_cfg[k]) for k in callbacks_cfg]
         trainer_kwargs["max_steps"] = trainer_opt.max_steps
         trainer = Trainer.from_argparse_args(trainer_opt, **trainer_kwargs)
@@ -877,14 +890,19 @@ if __name__ == "__main__":
 
         def divein(*args, **kwargs):
             if trainer.global_rank == 0:
-                import pudb;
-                pudb.set_trace()
+                try:
+                    debugger = importlib.import_module("pudb")
+                except ImportError:
+                    import pdb as debugger
+                debugger.set_trace()
 
 
         import signal
 
-        signal.signal(signal.SIGUSR1, melk)
-        signal.signal(signal.SIGUSR2, divein)
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, melk)
+        if hasattr(signal, "SIGUSR2"):
+            signal.signal(signal.SIGUSR2, divein)
 
         # run
         if opt.train:
@@ -898,7 +916,7 @@ if __name__ == "__main__":
     except Exception:
         if opt.debug and trainer.global_rank == 0:
             try:
-                import pudb as debugger
+                debugger = importlib.import_module("pudb")
             except ImportError:
                 import pdb as debugger
             debugger.post_mortem()

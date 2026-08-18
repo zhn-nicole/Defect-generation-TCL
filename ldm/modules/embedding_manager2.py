@@ -48,10 +48,12 @@ class EmbeddingManager(nn.Module):
             progressive_words=False,
             mvtec_path=None,
             return_position=False,
+            lightweight_spatial_encoder=False,
             **kwargs
     ):
         super().__init__()
         self.return_position=return_position
+        self.lightweight_spatial_encoder = lightweight_spatial_encoder
         self.spatial_encoder = False
         self.string_to_token_dict = {}
 
@@ -80,7 +82,7 @@ class EmbeddingManager(nn.Module):
             placeholder_strings.extend(per_img_token_list)
         name_anomaly_file = 'name-anomaly.txt'
         with open(name_anomaly_file,'r') as f:
-            sample_anomaly_pairs=f.read().split('\n')
+            sample_anomaly_pairs = [line.strip() for line in f.read().splitlines() if line.strip()]
         for name in sample_anomaly_pairs:
             for idx, placeholder_string in enumerate(placeholder_strings):
 
@@ -188,14 +190,19 @@ class EmbeddingManager(nn.Module):
         return embedded_text,position
     def prepare_spatial_encoder(self,text_num=4):
         self.spatial_encoder = True
-        self.spatial_encoder_model = psp_encoders.GradualStyleEncoder(text_num=text_num).cuda()
+        encoder_cls = (
+            psp_encoders.LightweightSpatialEncoder
+            if self.lightweight_spatial_encoder
+            else psp_encoders.GradualStyleEncoder
+        )
+        self.spatial_encoder_model = encoder_cls(text_num=text_num).cuda()
 
     def save(self, ckpt_path):
         torch.save({"string_to_token": self.string_to_token_dict,
                     "string_to_param": self.string_to_param_dict}, ckpt_path)
 
     def load(self, ckpt_path):
-        ckpt = torch.load(ckpt_path, map_location='cpu')
+        ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
 
         self.string_to_token_dict = ckpt["string_to_token"]
         tmp = ckpt['string_to_param']
@@ -214,14 +221,36 @@ class EmbeddingManager(nn.Module):
         return self.string_to_param_dict.parameters()
 
     def embedding_to_coarse_loss(self):
+        if len(self.initial_embeddings) == 0:
+            raise RuntimeError(
+                "Embedding regularization requires an initializer embedding."
+            )
 
-        loss = 0.
-        num_embeddings = len(self.initial_embeddings)
+        # In this project the trainable embeddings are keyed by anomaly name
+        # (for example, ``pcb+ACT-C``), while the frozen initializer is keyed
+        # by the placeholder token (``*``).  They therefore cannot be looked
+        # up with the same key.  Each anomaly embedding is regularized toward
+        # the shared placeholder initializer instead.
+        if len(self.initial_embeddings) != 1:
+            raise RuntimeError(
+                "Expected exactly one placeholder initializer for embedding "
+                f"regularization, got {len(self.initial_embeddings)}."
+            )
 
-        for key in self.initial_embeddings:
-            optimized = self.string_to_param_dict[key]
-            coarse = self.initial_embeddings[key].clone().to(optimized.device)
+        coarse = next(iter(self.initial_embeddings.values()))
+        losses = []
+        for optimized in self.string_to_param_dict.values():
+            coarse_on_device = coarse.detach().to(optimized.device)
+            if optimized.shape != coarse_on_device.shape:
+                raise RuntimeError(
+                    "Embedding and initializer shapes must match for "
+                    f"regularization, got {tuple(optimized.shape)} and "
+                    f"{tuple(coarse_on_device.shape)}."
+                )
+            difference = optimized - coarse_on_device
+            losses.append(difference @ difference.T)
 
-            loss = loss + (optimized - coarse) @ (optimized - coarse).T / num_embeddings
+        if not losses:
+            raise RuntimeError("No trainable anomaly embeddings were initialized.")
 
-        return loss
+        return torch.stack(losses, dim=0).mean(dim=0)

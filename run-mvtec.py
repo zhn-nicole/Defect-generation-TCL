@@ -1,43 +1,70 @@
-import os
 import argparse
-parser=argparse.ArgumentParser()
-parser.add_argument(
-        "--data_path",
-        required=True,
-        type=str,
-        help="whether use ht encoder",
-    )
-parser.add_argument(
-        "--adaptive_mask",
-        action="store_true",
-        help='whether use adaptive attention reweighting',
-    )
-parser.add_argument(
-        "--gpu_id",
-        type=int, default=0,
-        help="whether use ht encoder",
-    )
-opt=parser.parse_args()
-root_dir=opt.data_path
-cnt=0
-flag=False
-# dirs1= ['bottle','cable','capsule','carpet','grid','hazelnut','leather','metal_nut','pill','screw','tile','transistor','toothbrush','wood','zipper']
-dirs1=os.listdir(root_dir)
-for dir1 in dirs1:
-    if os.path.isdir(os.path.join(root_dir,dir1)):
-        dirs=os.listdir(os.path.join(root_dir,dir1,'test'))
-        for dir2 in dirs:
-            if dir2!='good':
-                os.system('CUDA_VISIBLE_DEVICES=%d python train_mask.py --mvtec_path=%s --base configs/latent-diffusion/txt2img-1p4B-finetune.yaml -t --actual_resume ./models/ldm/text2img-large/model.ckpt  -n test --gpus 0, --init_word crack --sample_name=%s --anomaly_name=%s'%(opt.gpu_id,opt.data_path,dir1,dir2))
-                os.system(
-                    'CUDA_VISIBLE_DEVICES=%d python generate_mask.py --data_root=%s --sample_name=%s --anomaly_name=%s --data_root=%s'%(opt.gpu_id,opt.data_path,dir1,dir2,root_dir))
-                if opt.adaptive_mask:
-                    os.system(
-                        'CUDA_VISIBLE_DEVICES=%d python generate_with_mask.py --data_root=%s --sample_name=%s --anomaly_name=%s --adaptive_mask'%(opt.gpu_id,opt.data_path,dir1,dir2))
-                else:
-                    os.system(
-                        'CUDA_VISIBLE_DEVICES=%d python generate_with_mask.py --data_root=%s --sample_name=%s --anomaly_name=%s' % (
-                        opt.gpu_id, opt.data_path, dir1, dir2))
+import os
+import subprocess
+import sys
 
-#For generating texture anomaly (e.g., color in wood), set 'adaptive_mask' to be True to use Adaptive attention reweighting by '--adaptive_mask' in generate_with_mask.py
-#For generating structual anomaly (e.g., squeeze in capsule), set 'adaptive_mask' to be False by removing '--adaptive_mask' in generate_with_mask.py
+
+def run(command, gpu_id):
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    print("Running:", subprocess.list2cmdline(command), flush=True)
+    subprocess.run(command, env=env, check=True)
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--data_path", required=True, type=str)
+parser.add_argument("--adaptive_mask", action="store_true")
+parser.add_argument("--gpu_id", type=int, default=0)
+parser.add_argument("--batch_size", type=int, default=1)
+parser.add_argument("--num_samples", type=int, default=500)
+parser.add_argument("--mask_steps", type=int, default=5000)
+opt = parser.parse_args()
+
+root_dir = os.path.abspath(opt.data_path)
+base_configs = [
+    "configs/latent-diffusion/txt2img-1p4B-finetune.yaml",
+    "configs/latent-diffusion/anomalydiffusion-8gb.yaml",
+]
+
+for sample_name in sorted(os.listdir(root_dir)):
+    sample_dir = os.path.join(root_dir, sample_name)
+    test_dir = os.path.join(sample_dir, "test")
+    if not os.path.isdir(test_dir):
+        continue
+    for anomaly_name in sorted(os.listdir(test_dir)):
+        if anomaly_name == "good" or not os.path.isdir(os.path.join(test_dir, anomaly_name)):
+            continue
+        run([
+            sys.executable, "train_mask.py",
+            "--mvtec_path", root_dir,
+            "--base", *base_configs,
+            "-t",
+            "--low_vram",
+            "--no-test", "True",
+            "--actual_resume", "models/ldm/text2img-large/model.ckpt",
+            "-n", "mask",
+            "--gpus", "0,",
+            "--init_word", "crack",
+            "--sample_name", sample_name,
+            "--anomaly_name", anomaly_name,
+            "--max_steps_override", str(opt.mask_steps),
+        ], opt.gpu_id)
+        run([
+            sys.executable, "generate_mask.py",
+            "--data_root", root_dir,
+            "--sample_name", sample_name,
+            "--anomaly_name", anomaly_name,
+            "--batch_size", str(opt.batch_size),
+            "--num_samples", str(opt.num_samples),
+        ], opt.gpu_id)
+        generation_command = [
+            sys.executable, "generate_with_mask.py",
+            "--data_root", root_dir,
+            "--sample_name", sample_name,
+            "--anomaly_name", anomaly_name,
+            "--batch_size", str(opt.batch_size),
+            "--num_samples", str(opt.num_samples),
+        ]
+        if opt.adaptive_mask:
+            generation_command.append("--adaptive_mask")
+        run(generation_command, opt.gpu_id)

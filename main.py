@@ -1,4 +1,12 @@
 import argparse, os, sys, datetime, glob, importlib, csv
+
+# Zero-argument defaults for the dedicated RTX 4090 server checkout.  Keep
+# local/other checkouts on the original explicit-argument behavior.
+SERVER_PROJECT_ROOT = "/data2/autorepair/ruanzhifeng/wangkai/anomalydiffusion-master"
+IS_CONFIGURED_SERVER = os.path.abspath(os.path.dirname(__file__)) == SERVER_PROJECT_ROOT
+if IS_CONFIGURED_SERVER:
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "4")
+
 import numpy as np
 import time
 import torch
@@ -24,11 +32,12 @@ from ldm.util import instantiate_from_config
 
 def load_model_from_config(config, ckpt, verbose=False):
     print(f"Loading model from {ckpt}")
-    pl_sd = torch.load(ckpt, map_location="cpu")
+    pl_sd = torch.load(ckpt, map_location="cpu", weights_only=True, mmap=True)
     sd = pl_sd["state_dict"]
-    config.model.params.ckpt_path = ckpt
+    config.model.params.pop("ckpt_path", None)
     model = instantiate_from_config(config.model)
-    m, u = model.load_state_dict(sd, strict=False)
+    m, u = model.load_state_dict(sd, strict=False, assign=True)
+    del sd, pl_sd
     if len(m) > 0 and verbose:
         print("missing keys:")
         print(m)
@@ -51,6 +60,15 @@ def get_parser(**parser_kwargs):
             raise argparse.ArgumentTypeError("Boolean value expected.")
 
     parser = argparse.ArgumentParser(**parser_kwargs)
+    project_root = SERVER_PROJECT_ROOT if IS_CONFIGURED_SERVER else os.path.abspath(os.path.dirname(__file__))
+    mvtec_v2 = os.path.join(project_root, "data", "mvtec_act_50x_actc")
+    mvtec_default = mvtec_v2 if os.path.isdir(os.path.join(mvtec_v2, "pcb")) else os.path.join(project_root, "data", "mvtec")
+    server_base_configs = [
+        os.path.join(project_root, "configs", "latent-diffusion", "txt2img-1p4B-finetune-encoder+embedding.yaml"),
+        # Improved RTX 4090 profile: native 256x256 defect patches, all defects,
+        # and 6000 optimization steps.
+        os.path.join(project_root, "configs", "latent-diffusion", "anomalydiffusion-4090-native.yaml"),
+    ]
     parser.add_argument(
         "--log_loss",
         action="store_true", default=False,
@@ -63,13 +81,13 @@ def get_parser(**parser_kwargs):
     )
     parser.add_argument(
         "--mvtec_path",
-        type=str, default=None,
+        type=str, default=mvtec_default if IS_CONFIGURED_SERVER else None,
         help="mvtec_path",
-        required=True
+        required=not IS_CONFIGURED_SERVER
     )
     parser.add_argument(
         "--data_enhance",
-        action="store_true", default=False,
+        action="store_true", default=IS_CONFIGURED_SERVER,
         help="whether use ht encoder",
     )
     parser.add_argument(
@@ -96,13 +114,28 @@ def get_parser(**parser_kwargs):
     )
     parser.add_argument(
         "--spatial_encoder_embedding",
-        action="store_true", default=False,
+        action="store_true", default=IS_CONFIGURED_SERVER,
         help="whether use ht encoder",
     )
     parser.add_argument(
         "--spatial_encoder",
         action="store_true",default=False,
         help="whether use ht encoder",
+    )
+    parser.add_argument(
+        "--low_vram",
+        action="store_true", default=False,
+        help="Keep frozen LDM components in fp16 for 8 GB GPUs",
+    )
+    parser.add_argument(
+        "--native_patch_training",
+        action="store_true", default=IS_CONFIGURED_SERVER,
+        help="train on native-resolution 256x256 crops centered on every defect mask",
+    )
+    parser.add_argument(
+        "--run_dir_name",
+        type=str, default="anomaly-4090-native-6000" if IS_CONFIGURED_SERVER else "anomaly-checkpoints",
+        help="subdirectory under --logdir used for this training run",
     )
     parser.add_argument(
         "-n",
@@ -129,14 +162,14 @@ def get_parser(**parser_kwargs):
         metavar="base_config.yaml",
         help="paths to base configs. Loaded from left-to-right. "
              "Parameters can be overwritten or added with command-line options of the form `--key value`.",
-        default=list(),
+        default=server_base_configs if IS_CONFIGURED_SERVER else list(),
     )
     parser.add_argument(
         "-t",
         "--train",
         type=str2bool,
         const=True,
-        default=False,
+        default=IS_CONFIGURED_SERVER,
         nargs="?",
         help="train",
     )
@@ -144,7 +177,7 @@ def get_parser(**parser_kwargs):
         "--no-test",
         type=str2bool,
         const=True,
-        default=False,
+        default=IS_CONFIGURED_SERVER,
         nargs="?",
         help="disable test",
     )
@@ -180,7 +213,7 @@ def get_parser(**parser_kwargs):
         "-l",
         "--logdir",
         type=str,
-        default="logs",
+        default=os.path.join(project_root, "logs") if IS_CONFIGURED_SERVER else "logs",
         help="directory for logging dat shit",
     )
     parser.add_argument(
@@ -202,7 +235,8 @@ def get_parser(**parser_kwargs):
 
     parser.add_argument("--actual_resume",
                         type=str,
-                        required=True,
+                        default=os.path.join(project_root, "models", "ldm", "text2img-large", "model.ckpt") if IS_CONFIGURED_SERVER else None,
+                        required=not IS_CONFIGURED_SERVER,
                         help="Path to model to actually resume from")
 
     parser.add_argument("--data_root",
@@ -220,6 +254,7 @@ def get_parser(**parser_kwargs):
 
     parser.add_argument("--init_word",
                         type=str,
+                        default="anomaly" if IS_CONFIGURED_SERVER else None,
                         help="Word to use as source for initial token embedding")
 
     return parser
@@ -228,6 +263,17 @@ parser = get_parser()
 parser = Trainer.add_argparse_args(parser)
 
 opt, unknown = parser.parse_known_args()
+if IS_CONFIGURED_SERVER:
+    required_paths = [opt.mvtec_path, opt.actual_resume, *opt.base]
+    missing_paths = [path for path in required_paths if not os.path.exists(path)]
+    if missing_paths:
+        parser.error("configured server path(s) not found: " + ", ".join(missing_paths))
+    print("#### Zero-argument RTX 4090 server configuration #####")
+    print(f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}")
+    print(f"mvtec_path={opt.mvtec_path}")
+    print(f"base_configs={opt.base}")
+    print(f"checkpoint={opt.actual_resume}")
+    print(f"run_dir={os.path.join(opt.logdir, opt.run_dir_name)}")
 # import wandb
 # wandb.init(config=opt,
 #            project='anomaly diffusion',
@@ -364,7 +410,7 @@ class SetupCallback(Callback):
             ckpt_path = os.path.join(self.ckptdir, "last.ckpt")
             trainer.save_checkpoint(ckpt_path)
 
-    def on_pretrain_routine_start(self, trainer, pl_module):
+    def on_fit_start(self, trainer, pl_module):
         if trainer.global_rank == 0:
             # Create logdirs and save configs
             os.makedirs(self.logdir, exist_ok=True)
@@ -405,7 +451,7 @@ class ImageLogger(Callback):
         self.batch_freq = batch_frequency
         self.max_images = max_images
         self.logger_log_images = {
-            pl.loggers.TestTubeLogger: self._testtube,
+            pl.loggers.TensorBoardLogger: self._testtube,
         }
         self.save_dir=None
         self.test_dataset=test_dataset
@@ -471,7 +517,12 @@ class ImageLogger(Callback):
                 pl_module.eval()
 
             with torch.no_grad():
-                images = pl_module.log_images(batch, split=split, **self.log_images_kwargs)
+                with torch.autocast(
+                    device_type="cuda",
+                    dtype=torch.float16,
+                    enabled=pl_module.device.type == "cuda",
+                ):
+                    images = pl_module.log_images(batch, split=split, **self.log_images_kwargs)
 
             for k in images:
                 N = min(images[k].shape[0], self.max_images)
@@ -501,11 +552,11 @@ class ImageLogger(Callback):
             return True
         return False
 
-    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx):
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
         if not self.disabled and (pl_module.global_step > 0 or self.log_first_step):
             self.log_img(pl_module, batch, batch_idx, split="train")
 
-    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx):#每个epoch validate一次
+    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):#每个epoch validate一次
         if self.test_dataset:
             return
         if not self.disabled and pl_module.global_step > 0:
@@ -519,13 +570,13 @@ class CUDACallback(Callback):
     # see https://github.com/SeanNaren/minGPT/blob/master/mingpt/callback.py
     def on_train_epoch_start(self, trainer, pl_module):
         # Reset the memory use counter
-        torch.cuda.reset_peak_memory_stats(trainer.root_gpu)
-        torch.cuda.synchronize(trainer.root_gpu)
+        torch.cuda.reset_peak_memory_stats(trainer.strategy.root_device)
+        torch.cuda.synchronize(trainer.strategy.root_device)
         self.start_time = time.time()
 
     def on_train_epoch_end(self, trainer, pl_module):
-        torch.cuda.synchronize(trainer.root_gpu)
-        max_memory = torch.cuda.max_memory_allocated(trainer.root_gpu) / 2 ** 20
+        torch.cuda.synchronize(trainer.strategy.root_device)
+        max_memory = torch.cuda.max_memory_allocated(trainer.strategy.root_device) / 2 ** 20
         epoch_time = time.time() - self.start_time
 
         try:
@@ -604,7 +655,7 @@ if __name__ == "__main__":
 
         nowname = now + name + opt.postfix
         logdir = os.path.join(opt.logdir, nowname)
-    logdir=os.path.join(opt.logdir, 'anomaly-checkpoints')
+    logdir=os.path.join(opt.logdir, opt.run_dir_name)
     ckptdir = os.path.join(logdir, "checkpoints")
     cfgdir = os.path.join(logdir, "configs")
     seed_everything(opt.seed)
@@ -617,12 +668,10 @@ if __name__ == "__main__":
         lightning_config = config.pop("lightning", OmegaConf.create())
         # merge trainer cli with config
         trainer_config = lightning_config.get("trainer", OmegaConf.create())
-        # default to ddp
-        trainer_config["accelerator"] = "ddp"
         for k in nondefault_trainer_args(opt):
             trainer_config[k] = getattr(opt, k)
         if not "gpus" in trainer_config:
-            del trainer_config["accelerator"]
+            trainer_config.pop("accelerator", None)
             cpu = True
         else:
             gpuinfo = trainer_config["gpus"]
@@ -644,6 +693,8 @@ if __name__ == "__main__":
             model = load_model_from_config(config, opt.actual_resume)
         else:
             model = instantiate_from_config(config.model)
+        if opt.low_vram:
+            model.enable_low_vram()
         if opt.spatial_encoder_embedding:
             model.prepare_spatial_encoder(optimze_together=True,data_enhance=opt.data_enhance)
         elif opt.spatial_encoder:
@@ -669,15 +720,15 @@ if __name__ == "__main__":
                     "id": nowname,
                 }
             },
-            "testtube": {
-                "target": "pytorch_lightning.loggers.TestTubeLogger",
+            "tensorboard": {
+                "target": "pytorch_lightning.loggers.TensorBoardLogger",
                 "params": {
                     "name": "testtube",
                     "save_dir": logdir,
                 }
             },
         }
-        default_logger_cfg = default_logger_cfgs["testtube"]
+        default_logger_cfg = default_logger_cfgs["tensorboard"]
         if "logger" in lightning_config:
             logger_cfg = lightning_config.logger
         else:
@@ -786,12 +837,17 @@ if __name__ == "__main__":
         if opt.spatial_encoder_embedding:
             config.data.params.train.params.mvtec_path = opt.mvtec_path
             config.data.params.train.target = 'ldm.data.personalized.Personalized_mvtec_encoder'
-            config.data.params.train.params.data_enhance=True
+            config.data.params.train.params.data_enhance = opt.data_enhance and not opt.native_patch_training
+            if opt.native_patch_training:
+                config.data.params.train.params.native_patch = True
+                config.data.params.train.params.use_all_anomalies = True
             if opt.random_mask:
                 config.data.params.train.params.random_mask = True
             config.data.params.validation.params.mvtec_path = opt.mvtec_path
             config.data.params.validation.target = 'ldm.data.personalized.Personalized_mvtec_encoder'
             config.data.params.validation.params.set = 'validate'
+            if opt.native_patch_training:
+                config.data.params.validation.params.native_patch = True
         elif opt.spatial_encoder:
             config.data.params.train.target = 'ldm.data.personalized.PersonalizedBase_json'
             config.data.params.validation.target = 'ldm.data.personalized.PersonalizedBase_json'
@@ -851,14 +907,19 @@ if __name__ == "__main__":
 
         def divein(*args, **kwargs):
             if trainer.global_rank == 0:
-                import pudb;
-                pudb.set_trace()
+                try:
+                    debugger = importlib.import_module("pudb")
+                except ImportError:
+                    import pdb as debugger
+                debugger.set_trace()
 
 
         import signal
 
-        signal.signal(signal.SIGUSR1, melk)
-        signal.signal(signal.SIGUSR2, divein)
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, melk)
+        if hasattr(signal, "SIGUSR2"):
+            signal.signal(signal.SIGUSR2, divein)
 
         # run
         if opt.train:
@@ -870,19 +931,19 @@ if __name__ == "__main__":
         if not opt.no_test and not trainer.interrupted:
             trainer.test(model, data)
     except Exception:
-        if opt.debug and trainer.global_rank == 0:
+        if opt.debug and "trainer" in locals() and trainer.global_rank == 0:
             try:
-                import pudb as debugger
+                debugger = importlib.import_module("pudb")
             except ImportError:
                 import pdb as debugger
             debugger.post_mortem()
         raise
     finally:
         # move newly created debug project to debug_runs
-        if opt.debug and not opt.resume and trainer.global_rank == 0:
+        if opt.debug and not opt.resume and "trainer" in locals() and trainer.global_rank == 0:
             dst, name = os.path.split(logdir)
             dst = os.path.join(dst, "debug_runs", name)
             os.makedirs(os.path.split(dst)[0], exist_ok=True)
             os.rename(logdir, dst)
-        if trainer.global_rank == 0:
+        if "trainer" in locals() and trainer.global_rank == 0:
             print(trainer.profiler.summary())

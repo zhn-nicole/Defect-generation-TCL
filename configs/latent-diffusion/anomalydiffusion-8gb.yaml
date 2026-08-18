@@ -1,0 +1,19 @@
+model:
+  params:
+    personalization_config:
+      params:
+        lightweight_spatial_encoder: true
+
+data:
+  params:
+    batch_size: 1
+    num_workers: 0
+
+lightning:
+  trainer:
+    gpus: "0,"
+    precision: 16
+    accumulate_grad_batches: 4
+    gradient_clip_val: 1.0
+    benchmark: false
+    max_steps: 6000

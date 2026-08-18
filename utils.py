@@ -58,9 +58,13 @@ class random_transform(object):
     def __call__(self, image, mask):
         image=self.resize_512(image)
         mask=self.resize_512(mask)
+        fallback_image = self.resize_256(image)
+        fallback_mask = self.resize_256(mask)
         image, mask = self.transform(image, mask)
         mask2 = (mask > 0.5).int()
         x = torch.nonzero(mask2)
+        if x.numel() == 0:
+            return fallback_image, fallback_mask.float()
         x1, x2 = x[:, 2].min(), x[:, 2].max()
         y1, y2 = x[:, 3].min(), x[:, 3].max()
         crop_x1 = random.randint(0, x1)
@@ -69,6 +73,8 @@ class random_transform(object):
         crop_y2 = random.randint(y2, image.size(-1))
         image = self.resize_256(image[:, :, crop_x1:crop_x2, crop_y1:crop_y2])
         mask = self.resize_256(mask[:, :, crop_x1:crop_x2, crop_y1:crop_y2])
+        if torch.count_nonzero(mask > 0.5) == 0:
+            return fallback_image, fallback_mask.float()
         return image,mask.float()
 
 

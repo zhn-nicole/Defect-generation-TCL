@@ -1,0 +1,73 @@
+# Project-local agent/editor state
+/.agents/
+/.codex/
+/.idea/
+/.vscode/
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.venv/
+/venv/
+/env/
+
+# Root-level datasets and uploaded source data.
+# These patterns are anchored so ldm/data/ remains tracked as source code.
+/data/
+/data_*/
+/original_data/
+/T4-*/
+
+# Local editable/install copies of third-party projects. The lightweight
+# taming Python package is explicitly force-added; example data/assets remain
+# ignored.
+/src/
+
+# Generated images, evaluation outputs, and temporary artifacts
+/generated*/
+/outputs/
+/results/
+/result.csv
+/generated_mask/
+/tools/
+*.tmp
+*.backup
+
+# Explicit local source snapshots retained only for manual comparison
+/configs/latent-diffusion/anomalydiffusion-4090-native-before.yaml
+/ldm/models/diffusion/ddpm-before.py
+
+# Accidental shell-redirection artifacts from local Git review
+/-files --others --exclude-standard
+/-remote --heads origin
+/tatus --short
+
+# Training logs and experiment tracking
+/logs/
+/train-logs/
+/lightning_logs/
+/wandb/
+events.out.tfevents.*
+*.log
+
+# Model weights and checkpoints
+/models/
+/checkpoints/
+*.ckpt
+*.pth
+*.pt
+*.pckl
+*.safetensors
+
+# Local paper copies (README analysis remains tracked)
+/*.pdf
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
