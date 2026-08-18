@@ -1,178 +1,264 @@
-import torch
-from unet_utils.data_loader import MVTecDRAEMTestDataset_partial
-from torch.utils.data import DataLoader
-import numpy as np
-from unet_utils.model_unet import  DiscriminativeSubNetwork
-import os
-from unet_utils.au_pro_util import calculate_au_pro
+import argparse
 import csv
-from sklearn.metrics import auc, roc_auc_score, average_precision_score, precision_recall_curve
+import os
+
+import numpy as np
+import torch
+from scipy.ndimage import label
+from scipy.optimize import linear_sum_assignment
+from sklearn.metrics import average_precision_score, precision_recall_curve, roc_auc_score
+from torch.utils.data import DataLoader
+
+from unet_utils.au_pro_util import calculate_au_pro
+from unet_utils.data_loader import MVTecDRAEMTestDataset_partial
+from unet_utils.model_unet import DiscriminativeSubNetwork
 
 
-def test(obj_names, mvtec_path, checkpoint_path):
-    obj_ap_pixel_list = []
-    obj_auroc_pixel_list = []
-    obj_ap_image_list = []
-    obj_auroc_image_list = []
-    obj_pro_image_list = []
-    from torchvision import transforms
-    resize_224=transforms.Resize([224,224])
-    crop_224=transforms.CenterCrop([224,224])
-    with open("result.csv", "w") as csvfile:
-        writer = csv.writer(csvfile)
-        writer.writerow(['Object', 'AUROC-I', 'AP-I', 'f1_max-I', 'AUROC-P', 'AP-P', 'f1_max-P', 'PRO-P'])
+def _safe_divide(numerator, denominator):
+    return float(numerator) / float(denominator) if denominator else float("nan")
+
+
+def _safe_binary_metric(metric_fn, targets, scores):
+    targets = np.asarray(targets)
+    if np.unique(targets).size < 2:
+        return float("nan")
+    return float(metric_fn(targets, scores))
+
+
+def _max_f1(targets, scores):
+    targets = np.asarray(targets)
+    if np.unique(targets).size < 2:
+        return float("nan")
+    precisions, recalls, _ = precision_recall_curve(targets, scores)
+    denominator = precisions + recalls
+    f1_scores = np.divide(
+        2.0 * precisions * recalls,
+        denominator,
+        out=np.zeros_like(denominator),
+        where=denominator > 0,
+    )
+    return float(np.max(f1_scores))
+
+
+def _mask_components(binary_mask, min_area):
+    """Return 8-connected boolean components, ignoring regions below min_area."""
+    labeled, component_count = label(
+        np.asarray(binary_mask, dtype=np.bool_),
+        structure=np.ones((3, 3), dtype=np.uint8),
+    )
+    components = []
+    for component_id in range(1, component_count + 1):
+        component = labeled == component_id
+        if int(component.sum()) >= min_area:
+            components.append(component)
+    return components
+
+
+def mask_instance_counts(gt_mask, pred_score, pred_threshold=0.5,
+                         iou_threshold=0.5, min_component_area=1):
+    """Match predicted/GT mask components one-to-one and return TP, FP and FN."""
+    gt_components = _mask_components(gt_mask > 0.5, min_component_area)
+    pred_components = _mask_components(pred_score >= pred_threshold, min_component_area)
+
+    if not gt_components:
+        return 0, len(pred_components), 0
+    if not pred_components:
+        return 0, 0, len(gt_components)
+
+    ious = np.zeros((len(gt_components), len(pred_components)), dtype=np.float64)
+    for gt_index, gt_component in enumerate(gt_components):
+        for pred_index, pred_component in enumerate(pred_components):
+            intersection = np.logical_and(gt_component, pred_component).sum()
+            union = np.logical_or(gt_component, pred_component).sum()
+            ious[gt_index, pred_index] = intersection / union if union else 0.0
+
+    gt_indices, pred_indices = linear_sum_assignment(-ious)
+    true_positives = sum(
+        ious[gt_index, pred_index] > iou_threshold
+        for gt_index, pred_index in zip(gt_indices, pred_indices)
+    )
+    false_positives = len(pred_components) - true_positives
+    false_negatives = len(gt_components) - true_positives
+    return int(true_positives), int(false_positives), int(false_negatives)
+
+
+def test(obj_names, mvtec_path, checkpoint_path, gpu_id=0,
+         pred_threshold=0.5, mask_iou_threshold=0.5,
+         min_component_area=1, anomaly_skip_fraction=0.0,
+         result_csv="result.csv"):
+    device = torch.device("cuda:%d" % gpu_id if torch.cuda.is_available() else "cpu")
+    result_rows = []
+
     for obj_name in obj_names:
         img_dim = 256
-        run_name = obj_name
-        model_seg = DiscriminativeSubNetwork(in_channels=3, out_channels=2)
-        if not os.path.exists(os.path.join(checkpoint_path, run_name+".pckl")):
-            print(os.path.join(checkpoint_path, run_name+".pckl"), 'not exists')
+        checkpoint_file = os.path.join(checkpoint_path, obj_name + ".pckl")
+        if not os.path.exists(checkpoint_file):
+            print(checkpoint_file, "not exists")
             continue
-        model_seg.load_state_dict(torch.load(os.path.join(checkpoint_path, run_name+".pckl"), map_location='cuda:0'))
-        model_seg.cuda()
+
+        model_seg = DiscriminativeSubNetwork(in_channels=3, out_channels=2)
+        model_seg.load_state_dict(torch.load(checkpoint_file, map_location=device))
+        model_seg.to(device)
         model_seg.eval()
-        dataset = MVTecDRAEMTestDataset_partial(mvtec_path + '/'+obj_name + "/test/", resize_shape=[img_dim, img_dim])
-        dataloader = DataLoader(dataset, batch_size=1,
-                                shuffle=False, num_workers=0)
 
-        total_pixel_scores = np.zeros((img_dim * img_dim * len(dataset)))
-        total_gt_pixel_scores = np.zeros((img_dim * img_dim * len(dataset)))
-        mask_cnt = 0
+        dataset = MVTecDRAEMTestDataset_partial(
+            os.path.join(mvtec_path, obj_name, "test"),
+            resize_shape=[img_dim, img_dim],
+            anomaly_skip_fraction=anomaly_skip_fraction,
+        )
+        if len(dataset) == 0:
+            print(obj_name, "has no test images; skipped")
+            continue
+        dataloader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
 
+        pixel_scores = []
+        gt_pixel_scores = []
         anomaly_score_gt = []
         anomaly_score_prediction = []
+        gt_masks = []
+        predicted_masks = []
+        total_tp = total_fp = total_fn = 0
 
-        gt_masks=[]
-        predicted_masks=[]
+        with torch.no_grad():
+            for sample_batched in dataloader:
+                image_batch = sample_batched["image"].to(device)
+                image_batch = image_batch[:, [2, 1, 0], :, :]
+                is_anomaly = float(sample_batched["has_anomaly"].numpy()[0, 0])
+                true_mask = sample_batched["mask"].numpy()[0, 0]
 
-        for i_batch, sample_batched in enumerate(dataloader):
+                out_mask = model_seg(image_batch)
+                out_mask_sm = torch.softmax(out_mask, dim=1)
+                out_mask_score = out_mask_sm[0, 1].detach().cpu().numpy()
+                averaged = torch.nn.functional.avg_pool2d(
+                    out_mask_sm[:, 1:, :, :], 21, stride=1, padding=10
+                )
 
-            gray_batch = sample_batched["image"].cuda()
-            gray_batch=gray_batch[:,[2,1,0],:,:]
-            is_normal = sample_batched["has_anomaly"].detach().numpy()[0 ,0]
-            anomaly_score_gt.append(is_normal)
-            true_mask = sample_batched["mask"]
+                anomaly_score_gt.append(is_anomaly)
+                anomaly_score_prediction.append(float(averaged.max().cpu()))
+                gt_masks.append(true_mask)
+                predicted_masks.append(out_mask_score)
+                gt_pixel_scores.append(true_mask.reshape(-1))
+                pixel_scores.append(out_mask_score.reshape(-1))
 
-            true_mask_cv = true_mask.detach().numpy()[0, :, :, :].transpose((1, 2, 0))
-            out_mask = model_seg(gray_batch)
-            img_dim=out_mask.size(-1)
-            out_mask_sm = torch.softmax(out_mask, dim=1)
+                tp, fp, fn = mask_instance_counts(
+                    true_mask,
+                    out_mask_score,
+                    pred_threshold=pred_threshold,
+                    iou_threshold=mask_iou_threshold,
+                    min_component_area=min_component_area,
+                )
+                total_tp += tp
+                total_fp += fp
+                total_fn += fn
 
-            out_mask_cv = out_mask_sm[0 ,1 ,: ,:].detach().cpu().numpy()
-            out_mask_averaged = torch.nn.functional.avg_pool2d(out_mask_sm[: ,1: ,: ,:], 21, stride=1,
-                                                               padding=21 // 2).cpu().detach().numpy()
-            image_score = np.max(out_mask_averaged)
-            anomaly_score_prediction.append(image_score)
+        anomaly_score_gt = np.asarray(anomaly_score_gt)
+        anomaly_score_prediction = np.asarray(anomaly_score_prediction)
+        total_gt_pixel_scores = np.concatenate(gt_pixel_scores).astype(np.uint8)
+        total_pixel_scores = np.concatenate(pixel_scores)
 
-            flat_true_mask = true_mask_cv.flatten()
-            flat_out_mask = out_mask_cv.flatten()
+        auroc_image = _safe_binary_metric(
+            roc_auc_score, anomaly_score_gt, anomaly_score_prediction
+        )
+        ap_image = _safe_binary_metric(
+            average_precision_score, anomaly_score_gt, anomaly_score_prediction
+        )
+        f1_image = _max_f1(anomaly_score_gt, anomaly_score_prediction)
+        auroc_pixel = _safe_binary_metric(
+            roc_auc_score, total_gt_pixel_scores, total_pixel_scores
+        )
+        ap_pixel = _safe_binary_metric(
+            average_precision_score, total_gt_pixel_scores, total_pixel_scores
+        )
+        max_f1_pixel = _max_f1(total_gt_pixel_scores, total_pixel_scores)
+        pro_pixel, _ = calculate_au_pro(gt_masks, predicted_masks)
 
-            gt_masks.append(true_mask_cv.squeeze())
-            predicted_masks.append(out_mask_cv.squeeze())
+        mask_recall = _safe_divide(total_tp, total_tp + total_fn)
+        mask_precision = _safe_divide(total_tp, total_tp + total_fp)
+        fp_per_image = float(total_fp) / len(dataset)
 
-            total_pixel_scores[mask_cnt * img_dim * img_dim:(mask_cnt + 1) * img_dim * img_dim] = flat_out_mask
-            total_gt_pixel_scores[mask_cnt * img_dim * img_dim:(mask_cnt + 1) * img_dim * img_dim] = flat_true_mask
-            mask_cnt += 1
+        row = {
+            "Object": obj_name,
+            "Images": len(dataset),
+            "Mask-TP": total_tp,
+            "Mask-FP": total_fp,
+            "Mask-FN": total_fn,
+            "Mask-Recall@IoU": mask_recall,
+            "Mask-Precision@IoU": mask_precision,
+            "FP/Image": fp_per_image,
+            "Pred-Threshold": pred_threshold,
+            "Mask-IoU-Threshold": mask_iou_threshold,
+            "Min-Component-Area": min_component_area,
+            "AUROC-I": auroc_image,
+            "AP-I": ap_image,
+            "F1max-I": f1_image,
+            "AUROC-P": auroc_pixel,
+            "AP-P": ap_pixel,
+            "F1max-P": max_f1_pixel,
+            "PRO-P": pro_pixel,
+        }
+        result_rows.append(row)
 
-        anomaly_score_prediction = np.array(anomaly_score_prediction)
-        anomaly_score_gt = np.array(anomaly_score_gt)
-        auroc = roc_auc_score(anomaly_score_gt, anomaly_score_prediction)
-        ap = average_precision_score(anomaly_score_gt, anomaly_score_prediction)
+        print("\n" + obj_name)
+        print("Mask Recall@IoU %.2f:    %.6f (%d TP / %d GT)" % (
+            mask_iou_threshold, mask_recall, total_tp, total_tp + total_fn))
+        print("Mask Precision@IoU %.2f: %.6f (%d TP / %d predictions)" % (
+            mask_iou_threshold, mask_precision, total_tp, total_tp + total_fp))
+        print("FP/Image:                %.6f (%d FP / %d images)" % (
+            fp_per_image, total_fp, len(dataset)))
+        print("Pixel AP:                %.6f" % ap_pixel)
+        print("Pixel F1max:             %.6f" % max_f1_pixel)
+        print("Pixel PRO:               %.6f" % pro_pixel)
+        if np.isnan(auroc_image):
+            print("Image AUROC/AP:          N/A (test set contains only one image class)")
+        else:
+            print("Image AUROC:             %.6f" % auroc_image)
+            print("Image AP:                %.6f" % ap_image)
 
-        precisions, recalls, thresholds = precision_recall_curve(anomaly_score_gt, anomaly_score_prediction)
-        f1_scores = (2 * precisions * recalls) / (precisions + recalls)
-        best_f1_score = np.max(f1_scores[np.isfinite(f1_scores)])
-        best_f1_score_index = np.argmax(f1_scores[np.isfinite(f1_scores)])
-        best_threshold = thresholds[best_f1_score_index]
-        f1_max= best_f1_score
-
-        total_gt_pixel_scores = total_gt_pixel_scores.astype(np.uint8)
-        total_gt_pixel_scores = total_gt_pixel_scores[:img_dim * img_dim * mask_cnt]
-        total_pixel_scores = total_pixel_scores[:img_dim * img_dim * mask_cnt]
-        auroc_pixel = roc_auc_score(total_gt_pixel_scores, total_pixel_scores)
-        ap_pixel = average_precision_score(total_gt_pixel_scores, total_pixel_scores)
-        #print(total_gt_pixel_scores.shape,total_pixel_scores.shape)
-        pro_pixel ,_ = calculate_au_pro(gt_masks, predicted_masks)
-
-        score_l, score_h, score_step = 0.0, 1.0, 0.05
-        gt = total_gt_pixel_scores.astype(np.bool_)
-        max_f1_px=-99
-        eps=1e-8
-        pr_px_norm=total_pixel_scores
-        for score in np.arange(score_l, score_h + 1e-3, score_step):
-            pr = pr_px_norm > score
-            total_area_intersect = np.logical_and(gt, pr).sum()
-            total_area_union = np.logical_or(gt, pr).sum()
-            total_area_pred_label = pr.sum()
-            total_area_label = gt.sum()
-            precision = total_area_intersect / (total_area_pred_label + eps)
-            recall = total_area_intersect / (total_area_label + eps)
-            f1_px = 2 * precision * recall / (
-                     precision + recall + eps)
-            max_f1_px=max(max_f1_px,f1_px)
-
-
-
-        obj_ap_pixel_list.append(ap_pixel)
-        obj_auroc_pixel_list.append(auroc_pixel)
-        obj_auroc_image_list.append(auroc)
-        obj_ap_image_list.append(ap)
-        obj_pro_image_list.append(pro_pixel)
-        print(obj_name)
-        print("AUC Image:  " +str(auroc))
-        print("AP Image:  " +str(ap))
-        print("f1_max   "+str(f1_max))
-        print("AUC Pixel:  " +str(auroc_pixel))
-        print("AP Pixel:  " +str(ap_pixel))
-        print("max_f1 Pixel:  " + str(ap_pixel))
-        print("Pro Pixel:  " + str(pro_pixel))
-        print("==============================")
-        datas=[auroc,ap,f1_max,auroc_pixel,ap_pixel,max_f1_px,pro_pixel]
-        for i in range(len(datas)):
-            if datas[i]==1:
-                datas[i]='100'
-            else:
-                datas[i]=str(round(100*datas[i],1))
-        with open("result.csv", "a") as csvfile:
-            writer = csv.writer(csvfile)
-            writer.writerow([obj_name,datas[0],datas[1], datas[2],datas[3], datas[4],datas[5],datas[6]])
-    print("AUC Image mean:  " + str(np.mean(obj_auroc_image_list)))
-    print("AP Image mean:  " + str(np.mean(obj_ap_image_list)))
-    print("AUC Pixel mean:  " + str(np.mean(obj_auroc_pixel_list)))
-    print("AP Pixel mean:  " + str(np.mean(obj_ap_pixel_list)))
-    print("Pro Pixel mean:  " + str(np.mean(obj_pro_image_list)))
+    if result_rows:
+        result_dir = os.path.dirname(os.path.abspath(result_csv))
+        os.makedirs(result_dir, exist_ok=True)
+        with open(result_csv, "w", newline="") as csvfile:
+            writer = csv.DictWriter(csvfile, fieldnames=list(result_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(result_rows)
+        print("\nResults saved to:", os.path.abspath(result_csv))
+    return result_rows
 
 
-if __name__=="__main__":
-    import argparse
+if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument('--gpu_id',default=0, type=int)
-    parser.add_argument('--sample_name',type=str, default='all')
-    parser.add_argument('--mvtec_path', action='store', type=str, required=True)
-    parser.add_argument('--checkpoint_path',  type=str, default='checkpoints/localization')
-
+    parser.add_argument("--gpu_id", default=0, type=int)
+    parser.add_argument("--sample_name", type=str, default="all")
+    parser.add_argument("--mvtec_path", type=str, required=True)
+    parser.add_argument("--checkpoint_path", type=str, default="checkpoints/localization")
+    parser.add_argument("--pred_threshold", type=float, default=0.5,
+                        help="Threshold used to binarize the predicted defect probability mask.")
+    parser.add_argument("--mask_iou_threshold", type=float, default=0.5,
+                        help="A one-to-one component match counts as TP only when mask IoU is greater than this value.")
+    parser.add_argument("--min_component_area", type=int, default=1,
+                        help="Ignore GT/predicted connected components smaller than this many resized pixels.")
+    parser.add_argument("--anomaly_skip_fraction", type=float, default=0.0,
+                        help="Optional legacy anomaly prefix fraction to skip; default evaluates all images.")
+    parser.add_argument("--result_csv", type=str, default="result.csv")
     args = parser.parse_args()
-    if args.sample_name=='all':
-        obj_list = ['capsule',
-                    'bottle',
-                    'carpet',
-                    'leather',
-                    'pill',
-                    'transistor',
-                    'tile',
-                    'cable',
-                    'zipper',
-                    'toothbrush',
-                    'metal_nut',
-                    'hazelnut',
-                    'screw',
-                    'grid',
-                    'wood'
-                    ]
+
+    if args.sample_name == "all":
+        obj_list = [
+            "capsule", "bottle", "carpet", "leather", "pill", "transistor",
+            "tile", "cable", "zipper", "toothbrush", "metal_nut", "hazelnut",
+            "screw", "grid", "wood",
+        ]
     else:
         obj_list = [args.sample_name]
 
-
-    with torch.cuda.device(args.gpu_id):
-        test(obj_list,args.mvtec_path, args.checkpoint_path)
-
+    test(
+        obj_list,
+        args.mvtec_path,
+        args.checkpoint_path,
+        gpu_id=args.gpu_id,
+        pred_threshold=args.pred_threshold,
+        mask_iou_threshold=args.mask_iou_threshold,
+        min_component_area=args.min_component_area,
+        anomaly_skip_fraction=args.anomaly_skip_fraction,
+        result_csv=args.result_csv,
+    )

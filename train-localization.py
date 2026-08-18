@@ -122,7 +122,7 @@ def train_on_device(obj_names, args):
 
         dataset = MVTec_Anomaly_Detection(args,obj_name,length=500)
         dataloader = DataLoader(dataset, batch_size=args.bs,
-                                shuffle=True, num_workers=16)
+                                shuffle=True, num_workers=args.num_workers)
 
         n_iter = 0
         last_sum=0
@@ -160,6 +160,7 @@ if __name__=="__main__":
     parser.add_argument('--lr', action='store', type=float,default=0.0001, required=False)
     parser.add_argument('--epochs', action='store', type=int,default=200, required=False)
     parser.add_argument('--gpu_id', action='store', type=int, default=0, required=False)
+    parser.add_argument('--num_workers', action='store', type=int, default=0)
     parser.add_argument('--log_path', action='store', type=str,default='./logs/ ', required=False)
     parser.add_argument('--visualize', action='store_true')
     parser.add_argument('--test_separately', action='store_true',default=False)
@@ -195,6 +196,5 @@ if __name__=="__main__":
     with torch.cuda.device(args.gpu_id):
         train_on_device(picked_classes, args)
 #python train-unet.py --data_path $path_to_the_generated_data  --save_path ./ --mvtec_path=$path_to_mvtec --sample_name=capsule
-
 
 
