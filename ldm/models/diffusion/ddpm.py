@@ -136,6 +136,11 @@ class DDPM(pl.LightningModule):
                  rgb_reconstruction_epsilon=1.0e-3,
                  rgb_reconstruction_contrast_threshold=0.0,
                  rgb_reconstruction_context_pixels=12,
+                 rgb_reconstruction_use_original_target=False,
+                 rgb_delta_weight=0.0,
+                 rgb_gradient_weight=0.0,
+                 rgb_boundary_weight=0.0,
+                 rgb_boundary_pixels=2,
                  training_step_offset=0,
                  unfreeze_model=False,
                  model_lr=0.,
@@ -207,6 +212,13 @@ class DDPM(pl.LightningModule):
         self.rgb_reconstruction_context_pixels = int(
             rgb_reconstruction_context_pixels
         )
+        self.rgb_reconstruction_use_original_target = bool(
+            rgb_reconstruction_use_original_target
+        )
+        self.rgb_delta_weight = float(rgb_delta_weight)
+        self.rgb_gradient_weight = float(rgb_gradient_weight)
+        self.rgb_boundary_weight = float(rgb_boundary_weight)
+        self.rgb_boundary_pixels = max(int(rgb_boundary_pixels), 1)
         self.training_step_offset = int(training_step_offset)
 
         self.unfreeze_model = unfreeze_model
@@ -1015,7 +1027,12 @@ class LatentDiffusion(DDPM):
             binary_mask = total_dict["mask"].to(device=x.device, dtype=x.dtype)
             if (
                 self.rgb_control_training
-                and self.rgb_reconstruction_weight > 0
+                and (
+                    self.rgb_reconstruction_weight > 0
+                    or self.rgb_delta_weight > 0
+                    or self.rgb_gradient_weight > 0
+                    or self.rgb_boundary_weight > 0
+                )
             ):
                 # Preserve the original anomalous RGB target when measuring
                 # whether a sample contains enough color contrast to supervise.
@@ -1511,14 +1528,19 @@ class LatentDiffusion(DDPM):
             loss += (self.embedding_reg_weight * loss_embedding_reg_raw)
             loss_dict.update({f'{prefix}/loss': loss})
 
-        # Optional RGB reconstruction objective for the lightweight ControlNet.
-        # It is deliberately independent of the archived relative-Lab loss:
-        # compare decoded x0 pixels directly inside the defect mask, only at
-        # reliable low-noise timesteps, and normalize by active mask area.
+        # Pixel/detail objectives for the lightweight RGB ControlNet. They are
+        # evaluated only at reliable low-noise timesteps and are normalized by
+        # mask area so tiny PCB defects are not diluted by the 256x256 canvas.
         artifact_step = int(self.global_step) + self.training_step_offset
+        rgb_detail_weight = (
+            self.rgb_reconstruction_weight
+            + self.rgb_delta_weight
+            + self.rgb_gradient_weight
+            + self.rgb_boundary_weight
+        )
         reconstruction_scheduled = (
             self.rgb_control_training
-            and self.rgb_reconstruction_weight > 0
+            and rgb_detail_weight > 0
             and image_mask is not None
             and artifact_step >= self.rgb_reconstruction_start_step
             and artifact_step % self.rgb_reconstruction_every_n_steps == 0
@@ -1532,11 +1554,15 @@ class LatentDiffusion(DDPM):
                         x_start[active_indices]
                     ).float().clamp(-1, 1)
                     if rgb_target_image is not None:
-                        contrast_target_image = rgb_target_image[
+                        original_target_image = rgb_target_image[
                             active_indices
                         ].float().clamp(-1, 1)
                     else:
-                        contrast_target_image = decoded_target_image
+                        original_target_image = decoded_target_image
+                    if self.rgb_reconstruction_use_original_target:
+                        reconstruction_target_image = original_target_image
+                    else:
+                        reconstruction_target_image = decoded_target_image
 
                 if self.parameterization == "eps":
                     pred_x0 = self.predict_start_from_noise(
@@ -1562,7 +1588,7 @@ class LatentDiffusion(DDPM):
                     reconstruction_mask >= 0.5
                 ).to(pred_image.dtype)
 
-                difference = pred_image - decoded_target_image
+                difference = pred_image - reconstruction_target_image
                 charbonnier = torch.sqrt(
                     difference.square() + self.rgb_reconstruction_epsilon ** 2
                 )
@@ -1589,12 +1615,12 @@ class LatentDiffusion(DDPM):
                 ).clamp_min(1.0)
                 with torch.no_grad():
                     context_mean = (
-                        contrast_target_image * context_mask
+                        original_target_image * context_mask
                     ).sum(dim=(2, 3), keepdim=True) / context_denominator.view(
                         -1, 1, 1, 1
                     )
                     target_contrast = (
-                        (contrast_target_image - context_mean).abs()
+                        (original_target_image - context_mean).abs()
                         * reconstruction_mask
                     ).sum(dim=(1, 2, 3)) / denominator
 
@@ -1609,6 +1635,95 @@ class LatentDiffusion(DDPM):
                     reconstruction_per_sample * color_sample_weight
                 ).sum() / color_sample_weight.sum().clamp_min(1.0)
 
+                mask_pixels = reconstruction_mask.sum(
+                    dim=(1, 2, 3)
+                ).clamp_min(1.0)
+                pred_mean = (
+                    pred_image * reconstruction_mask
+                ).sum(dim=(2, 3)) / mask_pixels.unsqueeze(1)
+                with torch.no_grad():
+                    target_mean = (
+                        original_target_image * reconstruction_mask
+                    ).sum(dim=(2, 3)) / mask_pixels.unsqueeze(1)
+                    context_mean_flat = context_mean.squeeze(-1).squeeze(-1)
+                    target_delta = target_mean - context_mean_flat
+                pred_delta = pred_mean - context_mean_flat
+                delta_per_sample = F.smooth_l1_loss(
+                    pred_delta, target_delta, reduction="none"
+                ).mean(dim=1)
+                delta_raw = (
+                    delta_per_sample * color_sample_weight
+                ).sum() / color_sample_weight.sum().clamp_min(1.0)
+
+                def rgb_gradient_magnitude(image):
+                    luminance = (
+                        image[:, 0:1] * 0.299
+                        + image[:, 1:2] * 0.587
+                        + image[:, 2:3] * 0.114
+                    )
+                    sobel_x = image.new_tensor([
+                        [-1.0, 0.0, 1.0],
+                        [-2.0, 0.0, 2.0],
+                        [-1.0, 0.0, 1.0],
+                    ]).view(1, 1, 3, 3) / 8.0
+                    sobel_y = sobel_x.transpose(2, 3)
+                    grad_x = F.conv2d(luminance, sobel_x, padding=1)
+                    grad_y = F.conv2d(luminance, sobel_y, padding=1)
+                    return torch.sqrt(
+                        grad_x.square() + grad_y.square()
+                        + self.rgb_reconstruction_epsilon ** 2
+                    )
+
+                pred_gradient = rgb_gradient_magnitude(pred_image)
+                with torch.no_grad():
+                    target_gradient = rgb_gradient_magnitude(
+                        original_target_image
+                    )
+                gradient_difference = F.smooth_l1_loss(
+                    pred_gradient, target_gradient, reduction="none"
+                )
+                gradient_per_sample = (
+                    gradient_difference * reconstruction_mask
+                ).sum(dim=(1, 2, 3)) / mask_pixels
+                gradient_raw = (
+                    gradient_per_sample * color_sample_weight
+                ).sum() / color_sample_weight.sum().clamp_min(1.0)
+
+                boundary_pixels = self.rgb_boundary_pixels
+                boundary_kernel = boundary_pixels * 2 + 1
+                dilated_mask = F.max_pool2d(
+                    reconstruction_mask,
+                    kernel_size=boundary_kernel,
+                    stride=1,
+                    padding=boundary_pixels,
+                )
+                eroded_mask = 1.0 - F.max_pool2d(
+                    1.0 - reconstruction_mask,
+                    kernel_size=boundary_kernel,
+                    stride=1,
+                    padding=boundary_pixels,
+                )
+                boundary_mask = (dilated_mask - eroded_mask).clamp(0, 1)
+                boundary_denominator = boundary_mask.sum(
+                    dim=(1, 2, 3)
+                ).clamp_min(1.0)
+                # Match deployment: pixels outside the mask come directly from
+                # the real background, with no LAB correction or feathering.
+                pred_composed = (
+                    pred_image * reconstruction_mask
+                    + original_target_image * (1.0 - reconstruction_mask)
+                )
+                pred_boundary_gradient = rgb_gradient_magnitude(pred_composed)
+                boundary_difference = F.smooth_l1_loss(
+                    pred_boundary_gradient, target_gradient, reduction="none"
+                )
+                boundary_per_sample = (
+                    boundary_difference * boundary_mask
+                ).sum(dim=(1, 2, 3)) / boundary_denominator
+                boundary_raw = (
+                    boundary_per_sample * color_sample_weight
+                ).sum() / color_sample_weight.sum().clamp_min(1.0)
+
                 if self.rgb_reconstruction_ramp_steps > 0:
                     ramp_progress = (
                         artifact_step - self.rgb_reconstruction_start_step
@@ -1620,10 +1735,26 @@ class LatentDiffusion(DDPM):
                     self.rgb_reconstruction_weight * ramp_progress
                 )
                 reconstruction_loss = reconstruction_weight * reconstruction_raw
-                loss = loss + reconstruction_loss
+                delta_loss = self.rgb_delta_weight * ramp_progress * delta_raw
+                gradient_loss = (
+                    self.rgb_gradient_weight * ramp_progress * gradient_raw
+                )
+                boundary_loss = (
+                    self.rgb_boundary_weight * ramp_progress * boundary_raw
+                )
+                loss = (
+                    loss + reconstruction_loss + delta_loss
+                    + gradient_loss + boundary_loss
+                )
                 loss_dict.update({
                     f'{prefix}/loss_rgb_reconstruction_raw': reconstruction_raw,
                     f'{prefix}/loss_rgb_reconstruction': reconstruction_loss,
+                    f'{prefix}/loss_rgb_delta_raw': delta_raw,
+                    f'{prefix}/loss_rgb_delta': delta_loss,
+                    f'{prefix}/loss_rgb_gradient_raw': gradient_raw,
+                    f'{prefix}/loss_rgb_gradient': gradient_loss,
+                    f'{prefix}/loss_rgb_boundary_raw': boundary_raw,
+                    f'{prefix}/loss_rgb_boundary': boundary_loss,
                     f'{prefix}/rgb_reconstruction_weight': loss.new_tensor(
                         reconstruction_weight
                     ),

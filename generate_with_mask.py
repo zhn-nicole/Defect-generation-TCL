@@ -3,7 +3,6 @@ from omegaconf import OmegaConf
 from PIL import Image
 from tqdm import tqdm
 import numpy as np
-import cv2
 import torch
 import torch.nn.functional as F
 from ldm.util import instantiate_from_config
@@ -69,24 +68,6 @@ def setup_seed(seed):
     torch.backends.cudnn.deterministic = True
 
 
-def coordinate_lab_color(generated, original, mask, ring_pixels=12):
-    """Match the generated patch color to the target using only a ring outside the mask."""
-    gen_rgb = (((generated.float().clamp(-1, 1) + 1) / 2).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
-    ori_rgb = (((original.float().clamp(-1, 1) + 1) / 2).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
-    binary = (mask.numpy() > 0.5).astype(np.uint8)
-    kernel_size = max(3, int(ring_pixels) * 2 + 1)
-    ring = cv2.dilate(binary, np.ones((kernel_size, kernel_size), np.uint8)) > 0
-    ring &= binary == 0
-    if ring.sum() < 32:
-        return generated
-    gen_lab = cv2.cvtColor(gen_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    ori_lab = cv2.cvtColor(ori_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    gen_mean, ori_mean = gen_lab[ring].mean(0), ori_lab[ring].mean(0)
-    gen_std, ori_std = gen_lab[ring].std(0) + 1e-6, ori_lab[ring].std(0) + 1e-6
-    scale = np.clip(ori_std / gen_std, 0.67, 1.5)
-    corrected = (gen_lab - gen_mean) * scale + ori_mean
-    corrected = cv2.cvtColor(np.clip(corrected, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
-    return torch.from_numpy(corrected.copy()).permute(2, 0, 1).float() / 127.5 - 1.0
 def load_model_from_config(config, ckpt, verbose=False):
     print(f"Loading model from {ckpt}")
     pl_sd = torch.load(ckpt, map_location="cpu", weights_only=True, mmap=True)
@@ -261,8 +242,6 @@ if __name__ == "__main__":
                         help="search the selected normal image for the best local defect context")
     parser.add_argument("--placement_stride", type=int, default=16,
                         help="pixel stride for local placement search")
-    parser.add_argument("--lab_color_match", action="store_true", default=False,
-                        help="coordinate generated colors using the target ring outside the mask")
     parser.add_argument("--output_root", type=str, default="",
                         help="optional output root; an improved-mode directory is selected automatically")
     parser.add_argument(
@@ -359,7 +338,7 @@ if __name__ == "__main__":
         )
     if opt.output_root:
         output_root = opt.output_root
-    elif opt.structure_match_top_k or opt.local_registration or opt.placement_search or opt.lab_color_match:
+    elif opt.structure_match_top_k or opt.local_registration or opt.placement_search:
         output_root = 'generated_dataset_matched'
     else:
         output_root = 'generated_dataset_native' if opt.native_patch else 'generated_dataset'
@@ -430,12 +409,10 @@ if __name__ == "__main__":
                     recon_image=images['reconstruction']
                     for i in range(len(imgs)):
                         generated = imgs[i]
-                        if opt.lab_color_match:
-                            generated = coordinate_lab_color(generated, ori_images[i], mask[i])
                         if opt.preserve_background or opt.native_patch:
                             # Diffusion/VAE reconstruction can change the whole image slightly.
                             # Keep only the synthesized pixels inside the existing defect mask.
-                            binary_mask = (mask[i].unsqueeze(0) > 0.5).to(generated.dtype)
+                            binary_mask = mask[i].to(generated.dtype).unsqueeze(0)
                             composed = generated * binary_mask + ori_images[i] * (1.0 - binary_mask)
                             atomic_save_image(
                                 (generated + 1) / 2,
@@ -531,10 +508,9 @@ if __name__ == "__main__":
                             'placement_search_requested': bool(batch.get('placement_search_requested', torch.tensor([False]))[i]),
                             'placement_score': float(batch.get('placement_score', torch.tensor([float('nan')]))[i]),
                             'placement_stride': opt.placement_stride,
-                            'lab_color_match': opt.lab_color_match,
                             'ddim_steps': opt.ddim_steps,
                             'ddim_eta': opt.ddim_eta,
-                            'composition': 'binary_mask',
+                            'composition': 'hard_mask',
                         }
                         metadata_path = os.path.join(save_dir, 'metadata', '%d.json' % cnt)
                         metadata_temporary = os.path.join(
