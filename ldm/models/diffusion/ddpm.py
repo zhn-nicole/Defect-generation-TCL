@@ -29,6 +29,7 @@ from ldm.modules.diffusionmodules.util import make_beta_schedule, extract_into_t
 from ldm.models.diffusion.ddim import DDIMSampler
 #from ldm.models.vit import VisionTransformer as VIT
 import random
+import cv2
 __conditioning_keys__ = {'concat': 'c_concat',
                          'crossattn': 'c_crossattn',
                          'adm': 'y'}
@@ -42,6 +43,58 @@ def disabled_train(self, mode=True):
 
 def uniform_on_device(r1, r2, shape, device):
     return (r1 - r2) * torch.rand(*shape, device=device) + r2
+
+
+def mask_to_latent(mask, latent_hw, mode="interpolate", threshold=0.5):
+    """Convert batched image masks to binary ``[B, 1, H, W]`` latent masks.
+
+    Preserve the legacy bilinear mask shape whenever it remains visible, and
+    use max pooling only as a fallback for non-empty defects that would vanish
+    below the latent resolution.  Keeping the singleton channel dimension is
+    also essential: a ``[B, H, W]`` mask can otherwise broadcast its batch
+    dimension as the four latent channels when batch size happens to equal the
+    channel count.
+    """
+    if mask.ndim == 2:
+        mask = mask.unsqueeze(0).unsqueeze(0)
+    elif mask.ndim == 3:
+        mask = mask.unsqueeze(1)
+    elif mask.ndim != 4:
+        raise ValueError(f"Expected a 2D, 3D or 4D mask, got shape {tuple(mask.shape)}")
+    if mask.shape[1] != 1:
+        mask = mask.amax(dim=1, keepdim=True)
+    mask = mask.float()
+    # Use the exact legacy torchvision resize for the normal path so this
+    # change is isolated to masks that previously disappeared completely.
+    resized = transforms.Resize(latent_hw)(mask)
+    if mode == "hybrid_maxpool":
+        resized = torch.maximum(
+            resized, torch.nn.functional.adaptive_max_pool2d(mask, latent_hw)
+        )
+    elif mode != "interpolate":
+        raise ValueError(
+            "mask downsample mode must be 'interpolate' or "
+            f"'hybrid_maxpool', got {mode!r}"
+        )
+    resized = (resized >= float(threshold)).to(mask.dtype)
+
+    # Rescue individual connected components, not only samples whose complete
+    # mask disappeared. A large component can survive bilinear resize while a
+    # second, tiny PCB defect in the same image silently vanishes.
+    for batch_idx in range(mask.shape[0]):
+        source = (mask[batch_idx, 0].detach().cpu().numpy() > 0.5).astype(np.uint8)
+        component_count, labels = cv2.connectedComponents(source, connectivity=8)
+        for component_idx in range(1, component_count):
+            component = torch.from_numpy(labels == component_idx).to(
+                device=mask.device, dtype=mask.dtype
+            )[None, None]
+            pooled = torch.nn.functional.adaptive_max_pool2d(component, latent_hw)
+            pooled = (pooled > 0.5).to(mask.dtype)
+            if not torch.any((resized[batch_idx:batch_idx + 1] > 0.5) & (pooled > 0.5)):
+                resized[batch_idx:batch_idx + 1] = torch.maximum(
+                    resized[batch_idx:batch_idx + 1], pooled
+                )
+    return resized
 
 
 class DDPM(pl.LightningModule):
@@ -67,6 +120,28 @@ class DDPM(pl.LightningModule):
                  given_betas=None,
                  original_elbo_weight=0.,
                  embedding_reg_weight=0.,
+                 relative_color_ab_weight=0.,
+                 relative_color_l_weight=0.,
+                 relative_color_max_t=399,
+                 relative_color_context_pixels=12,
+                 attention_lora_rank=0,
+                 attention_lora_alpha=4.0,
+                 attention_lora_lr=1.0e-5,
+                 rgb_control_lr=1.0e-4,
+                 rgb_reconstruction_weight=0.0,
+                 rgb_reconstruction_start_step=0,
+                 rgb_reconstruction_ramp_steps=0,
+                 rgb_reconstruction_max_t=399,
+                 rgb_reconstruction_every_n_steps=1,
+                 rgb_reconstruction_epsilon=1.0e-3,
+                 rgb_reconstruction_contrast_threshold=0.0,
+                 rgb_reconstruction_context_pixels=12,
+                 rgb_reconstruction_use_original_target=False,
+                 rgb_delta_weight=0.0,
+                 rgb_gradient_weight=0.0,
+                 rgb_boundary_weight=0.0,
+                 rgb_boundary_pixels=2,
+                 training_step_offset=0,
                  unfreeze_model=False,
                  model_lr=0.,
                  v_posterior=0.,  # weight for choosing posterior variance as sigma = (1-v) * beta_tilde + v * beta
@@ -113,6 +188,38 @@ class DDPM(pl.LightningModule):
                 "mask_downsample_mode must be 'interpolate' or "
                 f"'hybrid_maxpool', got {self.mask_downsample_mode!r}"
             )
+        self.relative_color_ab_weight = float(relative_color_ab_weight)
+        self.relative_color_l_weight = float(relative_color_l_weight)
+        self.relative_color_max_t = int(relative_color_max_t)
+        self.relative_color_context_pixels = int(relative_color_context_pixels)
+        self.attention_lora_rank = int(attention_lora_rank)
+        self.attention_lora_alpha = float(attention_lora_alpha)
+        self.attention_lora_lr = float(attention_lora_lr)
+        self.attention_lora_enabled = False
+        self.rgb_control_lr = float(rgb_control_lr)
+        self.rgb_control_training = False
+        self.rgb_reconstruction_weight = float(rgb_reconstruction_weight)
+        self.rgb_reconstruction_start_step = int(rgb_reconstruction_start_step)
+        self.rgb_reconstruction_ramp_steps = int(rgb_reconstruction_ramp_steps)
+        self.rgb_reconstruction_max_t = int(rgb_reconstruction_max_t)
+        self.rgb_reconstruction_every_n_steps = max(
+            int(rgb_reconstruction_every_n_steps), 1
+        )
+        self.rgb_reconstruction_epsilon = float(rgb_reconstruction_epsilon)
+        self.rgb_reconstruction_contrast_threshold = float(
+            rgb_reconstruction_contrast_threshold
+        )
+        self.rgb_reconstruction_context_pixels = int(
+            rgb_reconstruction_context_pixels
+        )
+        self.rgb_reconstruction_use_original_target = bool(
+            rgb_reconstruction_use_original_target
+        )
+        self.rgb_delta_weight = float(rgb_delta_weight)
+        self.rgb_gradient_weight = float(rgb_gradient_weight)
+        self.rgb_boundary_weight = float(rgb_boundary_weight)
+        self.rgb_boundary_pixels = max(int(rgb_boundary_pixels), 1)
+        self.training_step_offset = int(training_step_offset)
 
         self.unfreeze_model = unfreeze_model
         self.model_lr = model_lr
@@ -516,17 +623,9 @@ class LatentDiffusion(DDPM):
         self.resize256=transforms.Resize((256,256))
         for param in self.embedding_manager.embedding_parameters():
             param.requires_grad = True
-    def build_spatial_condition(self, x, mask):
-        """Build the image fed to the spatial encoder.
 
-        Legacy AnomalyDiffusion used only the binary mask as spatial condition.
-        For PCB defect synthesis this is often too weak: the encoder knows the
-        defect location but not the local circuit/background structure.  The
-        `masked_image` mode keeps normal context outside the mask and hides the
-        defect area with a constant fill value, so training and inference can
-        condition on comparable background structure without leaking the true
-        training defect pixels.
-        """
+    def build_spatial_condition(self, x, mask):
+        """Build the spatial-encoder input without leaking defect pixels."""
         mode = getattr(self, "spatial_condition_mode", "mask")
         mask = mask.clamp(0, 1)
         if mode == "mask":
@@ -534,7 +633,9 @@ class LatentDiffusion(DDPM):
 
         image_01 = ((x.float() + 1.0) / 2.0).clamp(0, 1)
         if mode == "masked_image":
-            fill = torch.full_like(image_01, float(getattr(self, "spatial_mask_fill", 1.0)))
+            fill = torch.full_like(
+                image_01, float(getattr(self, "spatial_mask_fill", 1.0))
+            )
             return image_01 * (1.0 - mask) + fill * mask
         if mode == "context_only":
             return image_01 * (1.0 - mask)
@@ -548,9 +649,130 @@ class LatentDiffusion(DDPM):
             self.spatial_encoder =True
         self.embedding_manager.prepare_spatial_encoder(l)
         print(f"Spatial encoder condition mode: {self.spatial_condition_mode}")
+        self.prepare_attention_lora()
         if data_enhance:
             from utils import random_transform
             self.data_enhance=random_transform()
+
+    def prepare_attention_lora(self):
+        if self.attention_lora_rank <= 0 or self.attention_lora_enabled:
+            return
+        from ldm.modules.attention import CrossAttention
+        attention_count = 0
+        for module in self.model.diffusion_model.modules():
+            if isinstance(module, CrossAttention):
+                module.enable_lora(
+                    rank=self.attention_lora_rank,
+                    alpha=self.attention_lora_alpha,
+                )
+                attention_count += 1
+        for name, parameter in self.model.named_parameters():
+            parameter.requires_grad = "lora_layers" in name
+        self.attention_lora_enabled = True
+        lora_params = sum(
+            parameter.numel() for parameter in self.model.parameters()
+            if parameter.requires_grad
+        )
+        print(
+            f"Enabled attention LoRA in {attention_count} CrossAttention modules "
+            f"({lora_params:,} trainable parameters, rank={self.attention_lora_rank}, "
+            f"alpha={self.attention_lora_alpha})."
+        )
+
+    def attention_lora_state_dict(self):
+        return {
+            name: tensor.detach().cpu()
+            for name, tensor in self.model.state_dict().items()
+            if "lora_layers" in name
+        }
+
+    def load_attention_lora(self, path):
+        if self.attention_lora_rank <= 0:
+            raise ValueError("attention_lora_rank must be positive before loading LoRA weights")
+        self.prepare_attention_lora()
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        missing, unexpected = self.model.load_state_dict(state, strict=False)
+        missing_lora = [name for name in missing if "lora_layers" in name]
+        if missing_lora or unexpected:
+            raise RuntimeError(
+                f"Invalid attention LoRA checkpoint {path}: "
+                f"missing_lora={missing_lora}, unexpected={unexpected}"
+            )
+        print(f"Loaded attention LoRA weights from {path}")
+
+    def load_anomaly_training_state(self, checkpoint_dir, checkpoint_step):
+        checkpoint_step = int(checkpoint_step)
+        suffix = f"_gs-{checkpoint_step}"
+        spatial_path = os.path.join(checkpoint_dir, f"spatial_encoder{suffix}.pt")
+        embedding_path = os.path.join(checkpoint_dir, f"embeddings{suffix}.pt")
+        lora_path = os.path.join(checkpoint_dir, f"attention_lora{suffix}.pt")
+        required = [spatial_path, embedding_path]
+        if self.attention_lora_rank > 0:
+            required.append(lora_path)
+        if not all(os.path.isfile(path) for path in required):
+            plain_spatial = os.path.join(checkpoint_dir, "spatial_encoder.pt")
+            plain_embedding = os.path.join(checkpoint_dir, "embeddings.pt")
+            plain_lora = os.path.join(checkpoint_dir, "attention_lora.pt")
+            plain_required = [plain_spatial, plain_embedding]
+            if self.attention_lora_rank > 0:
+                plain_required.append(plain_lora)
+            if all(os.path.isfile(path) for path in plain_required):
+                spatial_path, embedding_path = plain_spatial, plain_embedding
+                if self.attention_lora_rank > 0:
+                    lora_path = plain_lora
+                required = plain_required
+                print(
+                    f"Step-suffixed anomaly checkpoints were not found at step {checkpoint_step}; "
+                    "using the retained final checkpoint files instead."
+                )
+        missing = [path for path in required if not os.path.isfile(path)]
+        if missing:
+            raise FileNotFoundError(f"Missing anomaly continuation checkpoints: {missing}")
+        self.embedding_manager.spatial_encoder_model.load_state_dict(
+            torch.load(spatial_path, map_location="cpu", weights_only=True)
+        )
+        self.embedding_manager.load(embedding_path)
+        if self.attention_lora_rank > 0:
+            self.load_attention_lora(lora_path)
+        print(
+            f"Initialized anomaly training state from {checkpoint_dir} at global step "
+            f"{checkpoint_step}."
+        )
+
+    def prepare_rgb_controlnet(self, train=True):
+        diffusion_model = self.model.diffusion_model
+        if not getattr(diffusion_model, "rgb_control_enabled", False):
+            raise RuntimeError("rgb_control_enabled must be true in the UNet config")
+        self.rgb_control_training = bool(train)
+        if train:
+            for parameter in self.model.parameters():
+                parameter.requires_grad = False
+            for parameter in self.embedding_manager.embedding_parameters():
+                parameter.requires_grad = False
+            if self.spatial_encoder:
+                for parameter in self.embedding_manager.spatial_encoder_model.parameters():
+                    parameter.requires_grad = False
+            for parameter in diffusion_model.rgb_control_parameters():
+                parameter.requires_grad = True
+        count = sum(
+            parameter.numel() for parameter in diffusion_model.rgb_control_parameters()
+            if parameter.requires_grad
+        )
+        print(f"RGB ControlNet prepared (train={train}, trainable parameters={count:,}).")
+
+    def rgb_control_state_dict(self):
+        return self.model.diffusion_model.rgb_control_state_dict()
+
+    def load_rgb_controlnet(self, path):
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        missing, unexpected = self.model.diffusion_model.load_state_dict(state, strict=False)
+        missing_control = [name for name in missing if name.startswith("rgb_control_")]
+        if missing_control or unexpected:
+            raise RuntimeError(
+                f"Invalid RGB ControlNet checkpoint {path}: "
+                f"missing_control={missing_control}, unexpected={unexpected}"
+            )
+        print(f"Loaded RGB ControlNet weights from {path}")
 
     def enable_low_vram(self):
         """Store frozen diffusion components in fp16 while trainable adapters stay fp32."""
@@ -801,7 +1023,36 @@ class LatentDiffusion(DDPM):
             # masked_img = tmp_mask
         encoder_posterior = self.encode_first_stage(x)
         z = self.get_first_stage_encoding(encoder_posterior).detach()
-
+        if getattr(self.model.diffusion_model, "rgb_control_enabled", False) and mask is not None:
+            binary_mask = total_dict["mask"].to(device=x.device, dtype=x.dtype)
+            if (
+                self.rgb_control_training
+                and (
+                    self.rgb_reconstruction_weight > 0
+                    or self.rgb_delta_weight > 0
+                    or self.rgb_gradient_weight > 0
+                    or self.rgb_boundary_weight > 0
+                )
+            ):
+                # Preserve the original anomalous RGB target when measuring
+                # whether a sample contains enough color contrast to supervise.
+                # The decoded latent target can already have tiny PCB defects
+                # blurred away by the frozen VAE.
+                total_dict["rgb_target_image"] = x.detach()
+            ring = F.max_pool2d(binary_mask, kernel_size=25, stride=1, padding=12) - binary_mask
+            ring_weight = ring.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
+            ring_mean = (x * ring).sum(dim=(2, 3), keepdim=True) / ring_weight
+            control_image = x * (1.0 - binary_mask) + ring_mean * binary_mask
+            with torch.no_grad():
+                control_posterior = self.encode_first_stage(control_image)
+                control_latent = self.get_first_stage_encoding(control_posterior).detach()
+            control_mask = mask_to_latent(
+                binary_mask,
+                control_latent.shape[-2:],
+                mode=self.mask_downsample_mode,
+                threshold=self.mask_downsample_threshold,
+            )
+            total_dict["control_cond"] = torch.cat([control_latent, control_mask], dim=1)
             #masked_img=(x+1)/2*tmp_mask+torch.zeros_like(x)*(1-tmp_mask)
         if self.model.conditioning_key is not None:
             if cond_key is None:
@@ -1089,7 +1340,6 @@ class LatentDiffusion(DDPM):
         return [rescale_bbox(b) for b in bboxes]
 
     def apply_model(self, x_noisy, t, cond, return_ids=False,mask=None,weight_map=None,**kwargs):
-
         if isinstance(cond, dict):
             # hybrid case, cond is exptected to be a dict
             pass
@@ -1209,46 +1459,23 @@ class LatentDiffusion(DDPM):
         kl_prior = normal_kl(mean1=qt_mean, logvar1=qt_log_variance, mean2=0.0, logvar2=0.0)
         return mean_flat(kl_prior) / np.log(2.0)
 
-    def _downsample_mask(self, mask, target_size):
-        """Resize a binary mask while optionally retaining tiny candidates.
-
-        Bilinear interpolation preserves the coarse mask contour. Adaptive
-        max-pooling preserves any positive source pixel falling into a latent
-        grid cell. Taking their maximum provides a conservative candidate mask
-        for small defects before thresholding.
-        """
-        if mask is None:
-            return None
-        restore_channel = False
-        if mask.ndim == 3:
-            mask = mask.unsqueeze(1)
-            restore_channel = True
-        if mask.ndim != 4:
-            raise ValueError(f"Expected a BxCxHxW mask, got shape {tuple(mask.shape)}")
-
-        mask = mask.float()
-        interpolated = F.interpolate(
-            mask,
-            size=target_size,
-            mode="bilinear",
-            align_corners=False,
-        )
-        if self.mask_downsample_mode == "hybrid_maxpool":
-            pooled = F.adaptive_max_pool2d(mask, output_size=target_size)
-            resized = torch.maximum(interpolated, pooled)
-        else:
-            resized = interpolated
-        resized = (resized >= self.mask_downsample_threshold).to(mask.dtype)
-        return resized[:, 0] if restore_channel else resized
-
-    def p_losses(self, x_start, cond, t,mask=None, noise=None):
+    def p_losses(self, x_start, cond, t,mask=None, noise=None, control_cond=None,
+                 rgb_target_image=None):
         noise = default(noise, lambda: torch.randn_like(x_start))
+        image_mask = mask
         if mask is not None:
-            mask = self._downsample_mask(mask, x_start.shape[-2:])
+            mask = mask_to_latent(
+                mask,
+                x_start.shape[-2:],
+                mode=self.mask_downsample_mode,
+                threshold=self.mask_downsample_threshold,
+            )
         #print(mask,mask.mean())
         #x_start=torch.zeros_like(x_start)*mask+(1-mask)*x_start
         x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise)
-        model_output = self.apply_model(x_noisy, t, cond,mask=mask)
+        model_output = self.apply_model(
+            x_noisy, t, cond, mask=mask, control_cond=control_cond
+        )
 
         loss_dict = {}
         prefix = 'train' if self.training else 'val'
@@ -1259,12 +1486,16 @@ class LatentDiffusion(DDPM):
             target = noise
         else:
             raise NotImplementedError()
+        elementwise_loss = self.get_loss(model_output, target, mean=False)
         if mask is not None:
-            # model_output=model_output*(1-mask)
-            # target=target*(1-mask)
-            model_output = model_output * mask
-            target = target * mask
-        loss_simple = self.get_loss(model_output, target, mean=False).mean([1, 2, 3])
+            # Give every sample comparable weight regardless of defect area. The
+            # previous full-tensor mean diluted tiny PCB defects by the 32x32
+            # latent canvas and let large masks dominate optimization.
+            masked_loss = elementwise_loss * mask
+            valid_elements = mask.sum(dim=(1, 2, 3)).clamp_min(1.0) * elementwise_loss.shape[1]
+            loss_simple = masked_loss.sum(dim=(1, 2, 3)) / valid_elements
+        else:
+            loss_simple = elementwise_loss.mean(dim=(1, 2, 3))
         loss_dict.update({f'{prefix}/loss_simple': loss_simple.mean()})
         #print(self.logvar)
         logvar_t = self.logvar[t].to(self.device)
@@ -1276,19 +1507,338 @@ class LatentDiffusion(DDPM):
 
         loss = self.l_simple_weight * loss.mean()
 
-        loss_vlb = self.get_loss(model_output, target, mean=False).mean(dim=(1, 2, 3))
-        loss_vlb = (self.lvlb_weights[t] * loss_vlb).mean()
+        loss_vlb = (self.lvlb_weights[t] * loss_simple).mean()
         loss_dict.update({f'{prefix}/loss_vlb': loss_vlb})
         loss += (self.original_elbo_weight * loss_vlb)
         loss_dict.update({f'{prefix}/loss': loss})
 
+        # if self.embedding_reg_weight > 0:
+        #     loss_embedding_reg = self.embedding_manager.embedding_to_coarse_loss().mean()
+        #
+        #     loss_dict.update({f'{prefix}/loss_emb_reg': loss_embedding_reg})
+        #
+        #     loss += (self.embedding_reg_weight * loss_embedding_reg)
+        #     loss_dict.update({f'{prefix}/loss': loss})
+        # 无论 embedding_reg_weight 是否为0，都记录原始值，用于测量loss_simple和它的量级比例
+        loss_embedding_reg_raw = self.embedding_manager.embedding_to_coarse_loss().mean()
+        loss_dict.update({f'{prefix}/loss_emb_reg_raw': loss_embedding_reg_raw})
+
         if self.embedding_reg_weight > 0:
-            loss_embedding_reg = self.embedding_manager.embedding_to_coarse_loss().mean()
-
-            loss_dict.update({f'{prefix}/loss_emb_reg': loss_embedding_reg})
-
-            loss += (self.embedding_reg_weight * loss_embedding_reg)
+            loss_dict.update({f'{prefix}/loss_emb_reg': self.embedding_reg_weight * loss_embedding_reg_raw})
+            loss += (self.embedding_reg_weight * loss_embedding_reg_raw)
             loss_dict.update({f'{prefix}/loss': loss})
+
+        # Pixel/detail objectives for the lightweight RGB ControlNet. They are
+        # evaluated only at reliable low-noise timesteps and are normalized by
+        # mask area so tiny PCB defects are not diluted by the 256x256 canvas.
+        artifact_step = int(self.global_step) + self.training_step_offset
+        rgb_detail_weight = (
+            self.rgb_reconstruction_weight
+            + self.rgb_delta_weight
+            + self.rgb_gradient_weight
+            + self.rgb_boundary_weight
+        )
+        reconstruction_scheduled = (
+            self.rgb_control_training
+            and rgb_detail_weight > 0
+            and image_mask is not None
+            and artifact_step >= self.rgb_reconstruction_start_step
+            and artifact_step % self.rgb_reconstruction_every_n_steps == 0
+        )
+        if reconstruction_scheduled:
+            active = t <= self.rgb_reconstruction_max_t
+            if active.any():
+                active_indices = torch.where(active)[0]
+                with torch.no_grad():
+                    decoded_target_image = self.decode_first_stage_with_grad(
+                        x_start[active_indices]
+                    ).float().clamp(-1, 1)
+                    if rgb_target_image is not None:
+                        original_target_image = rgb_target_image[
+                            active_indices
+                        ].float().clamp(-1, 1)
+                    else:
+                        original_target_image = decoded_target_image
+                    if self.rgb_reconstruction_use_original_target:
+                        reconstruction_target_image = original_target_image
+                    else:
+                        reconstruction_target_image = decoded_target_image
+
+                if self.parameterization == "eps":
+                    pred_x0 = self.predict_start_from_noise(
+                        x_noisy[active_indices],
+                        t=t[active_indices],
+                        noise=model_output[active_indices],
+                    )
+                else:
+                    pred_x0 = model_output[active_indices]
+                pred_image = self.decode_first_stage_with_grad(
+                    pred_x0
+                ).float().clamp(-1, 1)
+
+                reconstruction_mask = image_mask[active_indices]
+                if reconstruction_mask.ndim == 3:
+                    reconstruction_mask = reconstruction_mask.unsqueeze(1)
+                reconstruction_mask = F.interpolate(
+                    reconstruction_mask.float(),
+                    size=pred_image.shape[-2:],
+                    mode="nearest",
+                )
+                reconstruction_mask = (
+                    reconstruction_mask >= 0.5
+                ).to(pred_image.dtype)
+
+                difference = pred_image - reconstruction_target_image
+                charbonnier = torch.sqrt(
+                    difference.square() + self.rgb_reconstruction_epsilon ** 2
+                )
+                denominator = (
+                    reconstruction_mask.sum(dim=(1, 2, 3)).clamp_min(1.0)
+                    * pred_image.shape[1]
+                )
+                reconstruction_per_sample = (
+                    charbonnier * reconstruction_mask
+                ).sum(dim=(1, 2, 3)) / denominator
+
+                ring_pixels = max(self.rgb_reconstruction_context_pixels, 1)
+                ring_kernel = ring_pixels * 2 + 1
+                context_mask = (
+                    F.max_pool2d(
+                        reconstruction_mask,
+                        kernel_size=ring_kernel,
+                        stride=1,
+                        padding=ring_pixels,
+                    ) - reconstruction_mask
+                ).clamp(0, 1)
+                context_denominator = context_mask.sum(
+                    dim=(1, 2, 3)
+                ).clamp_min(1.0)
+                with torch.no_grad():
+                    context_mean = (
+                        original_target_image * context_mask
+                    ).sum(dim=(2, 3), keepdim=True) / context_denominator.view(
+                        -1, 1, 1, 1
+                    )
+                    target_contrast = (
+                        (original_target_image - context_mean).abs()
+                        * reconstruction_mask
+                    ).sum(dim=(1, 2, 3)) / denominator
+
+                if self.rgb_reconstruction_contrast_threshold > 0:
+                    color_sample_weight = (
+                        target_contrast
+                        / self.rgb_reconstruction_contrast_threshold
+                    ).clamp(0, 1)
+                else:
+                    color_sample_weight = torch.ones_like(target_contrast)
+                reconstruction_raw = (
+                    reconstruction_per_sample * color_sample_weight
+                ).sum() / color_sample_weight.sum().clamp_min(1.0)
+
+                mask_pixels = reconstruction_mask.sum(
+                    dim=(1, 2, 3)
+                ).clamp_min(1.0)
+                pred_mean = (
+                    pred_image * reconstruction_mask
+                ).sum(dim=(2, 3)) / mask_pixels.unsqueeze(1)
+                with torch.no_grad():
+                    target_mean = (
+                        original_target_image * reconstruction_mask
+                    ).sum(dim=(2, 3)) / mask_pixels.unsqueeze(1)
+                    context_mean_flat = context_mean.squeeze(-1).squeeze(-1)
+                    target_delta = target_mean - context_mean_flat
+                pred_delta = pred_mean - context_mean_flat
+                delta_per_sample = F.smooth_l1_loss(
+                    pred_delta, target_delta, reduction="none"
+                ).mean(dim=1)
+                delta_raw = (
+                    delta_per_sample * color_sample_weight
+                ).sum() / color_sample_weight.sum().clamp_min(1.0)
+
+                def rgb_gradient_magnitude(image):
+                    luminance = (
+                        image[:, 0:1] * 0.299
+                        + image[:, 1:2] * 0.587
+                        + image[:, 2:3] * 0.114
+                    )
+                    sobel_x = image.new_tensor([
+                        [-1.0, 0.0, 1.0],
+                        [-2.0, 0.0, 2.0],
+                        [-1.0, 0.0, 1.0],
+                    ]).view(1, 1, 3, 3) / 8.0
+                    sobel_y = sobel_x.transpose(2, 3)
+                    grad_x = F.conv2d(luminance, sobel_x, padding=1)
+                    grad_y = F.conv2d(luminance, sobel_y, padding=1)
+                    return torch.sqrt(
+                        grad_x.square() + grad_y.square()
+                        + self.rgb_reconstruction_epsilon ** 2
+                    )
+
+                pred_gradient = rgb_gradient_magnitude(pred_image)
+                with torch.no_grad():
+                    target_gradient = rgb_gradient_magnitude(
+                        original_target_image
+                    )
+                gradient_difference = F.smooth_l1_loss(
+                    pred_gradient, target_gradient, reduction="none"
+                )
+                gradient_per_sample = (
+                    gradient_difference * reconstruction_mask
+                ).sum(dim=(1, 2, 3)) / mask_pixels
+                gradient_raw = (
+                    gradient_per_sample * color_sample_weight
+                ).sum() / color_sample_weight.sum().clamp_min(1.0)
+
+                boundary_pixels = self.rgb_boundary_pixels
+                boundary_kernel = boundary_pixels * 2 + 1
+                dilated_mask = F.max_pool2d(
+                    reconstruction_mask,
+                    kernel_size=boundary_kernel,
+                    stride=1,
+                    padding=boundary_pixels,
+                )
+                eroded_mask = 1.0 - F.max_pool2d(
+                    1.0 - reconstruction_mask,
+                    kernel_size=boundary_kernel,
+                    stride=1,
+                    padding=boundary_pixels,
+                )
+                boundary_mask = (dilated_mask - eroded_mask).clamp(0, 1)
+                boundary_denominator = boundary_mask.sum(
+                    dim=(1, 2, 3)
+                ).clamp_min(1.0)
+                # Match deployment: pixels outside the mask come directly from
+                # the real background, with no LAB correction or feathering.
+                pred_composed = (
+                    pred_image * reconstruction_mask
+                    + original_target_image * (1.0 - reconstruction_mask)
+                )
+                pred_boundary_gradient = rgb_gradient_magnitude(pred_composed)
+                boundary_difference = F.smooth_l1_loss(
+                    pred_boundary_gradient, target_gradient, reduction="none"
+                )
+                boundary_per_sample = (
+                    boundary_difference * boundary_mask
+                ).sum(dim=(1, 2, 3)) / boundary_denominator
+                boundary_raw = (
+                    boundary_per_sample * color_sample_weight
+                ).sum() / color_sample_weight.sum().clamp_min(1.0)
+
+                if self.rgb_reconstruction_ramp_steps > 0:
+                    ramp_progress = (
+                        artifact_step - self.rgb_reconstruction_start_step
+                    ) / float(self.rgb_reconstruction_ramp_steps)
+                    ramp_progress = min(max(ramp_progress, 0.0), 1.0)
+                else:
+                    ramp_progress = 1.0
+                reconstruction_weight = (
+                    self.rgb_reconstruction_weight * ramp_progress
+                )
+                reconstruction_loss = reconstruction_weight * reconstruction_raw
+                delta_loss = self.rgb_delta_weight * ramp_progress * delta_raw
+                gradient_loss = (
+                    self.rgb_gradient_weight * ramp_progress * gradient_raw
+                )
+                boundary_loss = (
+                    self.rgb_boundary_weight * ramp_progress * boundary_raw
+                )
+                loss = (
+                    loss + reconstruction_loss + delta_loss
+                    + gradient_loss + boundary_loss
+                )
+                loss_dict.update({
+                    f'{prefix}/loss_rgb_reconstruction_raw': reconstruction_raw,
+                    f'{prefix}/loss_rgb_reconstruction': reconstruction_loss,
+                    f'{prefix}/loss_rgb_delta_raw': delta_raw,
+                    f'{prefix}/loss_rgb_delta': delta_loss,
+                    f'{prefix}/loss_rgb_gradient_raw': gradient_raw,
+                    f'{prefix}/loss_rgb_gradient': gradient_loss,
+                    f'{prefix}/loss_rgb_boundary_raw': boundary_raw,
+                    f'{prefix}/loss_rgb_boundary': boundary_loss,
+                    f'{prefix}/rgb_reconstruction_weight': loss.new_tensor(
+                        reconstruction_weight
+                    ),
+                    f'{prefix}/rgb_reconstruction_active_fraction': active.float().mean(),
+                    f'{prefix}/rgb_target_contrast': target_contrast.mean(),
+                    f'{prefix}/rgb_color_sample_weight': color_sample_weight.mean(),
+                    f'{prefix}/loss': loss,
+                })
+
+        # Optional archived experiment. Both weights default to zero, so this
+        # branch has no effect unless an experiment config explicitly enables it.
+        relative_color_enabled = (
+            image_mask is not None
+            and (self.relative_color_ab_weight > 0 or self.relative_color_l_weight > 0)
+        )
+        if relative_color_enabled:
+            active = t <= self.relative_color_max_t
+            if active.any():
+                active_indices = torch.where(active)[0]
+                with torch.no_grad():
+                    target_image = self.decode_first_stage_with_grad(
+                        x_start[active_indices]
+                    ).float().clamp(-1, 1)
+                pred_x0 = self.predict_start_from_noise(
+                    x_noisy[active_indices],
+                    t=t[active_indices],
+                    noise=model_output[active_indices],
+                )
+                pred_image = self.decode_first_stage_with_grad(pred_x0).float().clamp(-1, 1)
+
+                color_mask = image_mask[active_indices]
+                if color_mask.ndim == 3:
+                    color_mask = color_mask.unsqueeze(1)
+                color_mask = F.interpolate(
+                    color_mask.float(), size=pred_image.shape[-2:], mode='nearest'
+                )
+                color_mask = (color_mask >= 0.5).float()
+                ring_width = max(self.relative_color_context_pixels, 1)
+                kernel_size = ring_width * 2 + 1
+                context_mask = (
+                    F.max_pool2d(color_mask, kernel_size=kernel_size, stride=1,
+                                 padding=ring_width) - color_mask
+                ).clamp(0, 1)
+
+                import kornia.color
+                pred_lab = kornia.color.rgb_to_lab((pred_image + 1.0) * 0.5)
+                with torch.no_grad():
+                    target_lab = kornia.color.rgb_to_lab((target_image + 1.0) * 0.5)
+                lab_scale = pred_lab.new_tensor([100.0, 128.0, 128.0]).view(1, 3, 1, 1)
+                pred_lab = pred_lab / lab_scale
+                target_lab = target_lab / lab_scale
+
+                def masked_mean(values, region):
+                    denominator = region.sum(dim=(2, 3)).clamp_min(1.0)
+                    return (values * region).sum(dim=(2, 3)) / denominator
+
+                pred_defect_mean = masked_mean(pred_lab, color_mask)
+                pred_context_mean = masked_mean(pred_lab, context_mask).detach()
+                with torch.no_grad():
+                    target_defect_mean = masked_mean(target_lab, color_mask)
+                    target_context_mean = masked_mean(target_lab, context_mask)
+
+                pred_delta = pred_defect_mean - pred_context_mean
+                target_delta = target_defect_mean - target_context_mean
+                relative_error = (pred_delta - target_delta).abs()
+                relative_l_raw = relative_error[:, 0].mean()
+                relative_ab_raw = relative_error[:, 1:3].mean()
+                relative_color_loss = (
+                    self.relative_color_l_weight * relative_l_raw
+                    + self.relative_color_ab_weight * relative_ab_raw
+                )
+                loss = loss + relative_color_loss
+                loss_dict.update({
+                    f'{prefix}/loss_relative_color_l_raw': relative_l_raw,
+                    f'{prefix}/loss_relative_color_ab_raw': relative_ab_raw,
+                    f'{prefix}/loss_relative_color': relative_color_loss,
+                    f'{prefix}/relative_color_active_fraction': active.float().mean(),
+                    f'{prefix}/loss': loss,
+                })
+            else:
+                loss_dict.update({
+                    f'{prefix}/relative_color_active_fraction': active.float().mean(),
+                })
+
         if self.log_loss:
             with open('loss.txt','a') as f:
                 f.write('%.6f\n'%float(loss))
@@ -1510,7 +2060,12 @@ class LatentDiffusion(DDPM):
         if 'mask' in total_dict:
             mask=total_dict['mask']
             log["mask"] = mask
-            mask = self._downsample_mask(mask, z.shape[-2:])
+            mask = mask_to_latent(
+                mask,
+                z.shape[-2:],
+                mode=self.mask_downsample_mode,
+                threshold=self.mask_downsample_threshold,
+            )
         N = min(x.shape[0], N)
         n_row = min(x.shape[0], n_row)
         log["inputs"] = x
@@ -1590,7 +2145,8 @@ class LatentDiffusion(DDPM):
             with self.ema_scope("Plotting Inpaint"):
                 samples, z_denoise_row = self.sample_log(cond=c,batch_size=N,ddim=use_ddim, eta=ddim_eta,ddim_steps=ddim_steps,
                                                              x0=z[:N], mask=mask,embedding_position=total_dict['position'],adaptive_mask=adaptive_mask,
-                                                             embedding_manager=self.cond_stage_model,decoder=self.decode_first_stage)
+                                                             embedding_manager=self.cond_stage_model,decoder=self.decode_first_stage,
+                                                             control_cond=total_dict.get("control_cond"))
                 # if adaptive_mask:
                 #     # samples, z_denoise_row = self.sample_log(cond=c,batch_size=N,ddim=use_ddim, eta=ddim_eta,ddim_steps=ddim_steps,
                 #     #                                          x0=z[:N], mask=mask,embedding_position=total_dict['position'],adaptive_mask=adaptive_mask,
@@ -1640,18 +2196,46 @@ class LatentDiffusion(DDPM):
             optimizer_z.step()
         return gen_img
     def configure_optimizers(self):
+        def with_optional_scheduler(optimizer):
+            if not self.use_scheduler:
+                return optimizer
+            scheduler = instantiate_from_config(self.scheduler_config)
+            print("Setting up step-wise LambdaLR scheduler for anomaly optimization...")
+            scheduler_config = {
+                'scheduler': LambdaLR(
+                    optimizer,
+                    lr_lambda=lambda step: scheduler.schedule(step + self.training_step_offset),
+                ),
+                'interval': 'step',
+                'frequency': 1,
+            }
+            return [optimizer], [scheduler_config]
+
         lr = self.learning_rate
+        if self.rgb_control_training:
+            control_params = [
+                parameter
+                for parameter in self.model.diffusion_model.rgb_control_parameters()
+                if parameter.requires_grad
+            ]
+            if not control_params:
+                raise RuntimeError("RGB ControlNet training requested but no parameters are trainable")
+            opt = torch.optim.AdamW(control_params, lr=self.rgb_control_lr)
+            return with_optional_scheduler(opt)
         if self.spatial_encoder_and_embedding:
             params = [
                 {'params': list(self.embedding_manager.embedding_parameters()), 'lr': lr},
                 {'params': list(self.embedding_manager.spatial_encoder_model.parameters()), 'lr': lr * 0.02},
             ]
+            lora_params = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
+            if lora_params:
+                params.append({'params': lora_params, 'lr': self.attention_lora_lr})
             opt = torch.optim.Adam(params, lr=lr)
-            return opt
+            return with_optional_scheduler(opt)
         if self.spatial_encoder:
             params=list(self.embedding_manager.spatial_encoder_model.parameters())
             opt = torch.optim.AdamW(params, lr=lr)
-            return opt
+            return with_optional_scheduler(opt)
         if self.embedding_manager is not None: # If using textual inversion
             embedding_params = list(self.embedding_manager.embedding_parameters())
             if self.unfreeze_model: # Are we allowing the base model to train? If so, set two different parameter groups.
@@ -1670,7 +2254,7 @@ class LatentDiffusion(DDPM):
 
                 opt = torch.optim.AdamW(params, lr=lr)
 
-        return opt
+        return with_optional_scheduler(opt)
 
     def configure_opt_embedding(self):
 
@@ -1717,6 +2301,7 @@ class LatentDiffusion(DDPM):
 
     @rank_zero_only
     def on_save_checkpoint(self, checkpoint):
+        artifact_step = self.global_step + self.training_step_offset
 
         if not self.unfreeze_model: # If we are not tuning the model itself, zero-out the checkpoint content to preserve memory.
             checkpoint.clear()
@@ -1726,13 +2311,42 @@ class LatentDiffusion(DDPM):
             os.makedirs('save_models/%s/%s'%(sub_dir,self.sample_name),exist_ok=True)
             os.makedirs('save_models/%s/%s/%s'%(sub_dir,self.sample_name,self.anomaly_name),exist_ok=True)
             self.embedding_manager.save(os.path.join(save_dir, "embeddings.pt"))
-            self.embedding_manager.save(os.path.join(save_dir, f"embeddings_gs-{self.global_step}.pt"))
+            self.embedding_manager.save(os.path.join(save_dir, f"embeddings_gs-{artifact_step}.pt"))
             return
         if os.path.isdir(self.trainer.checkpoint_callback.dirpath):
+            if self.rgb_control_training:
+                control_state = self.rgb_control_state_dict()
+                torch.save(
+                    control_state,
+                    os.path.join(self.trainer.checkpoint_callback.dirpath, "rgb_controlnet.pt"),
+                )
+                torch.save(
+                    control_state,
+                    os.path.join(
+                        self.trainer.checkpoint_callback.dirpath,
+                        f"rgb_controlnet_gs-{artifact_step}.pt",
+                    ),
+                )
+                return
             if self.spatial_encoder:
-                torch.save(self.embedding_manager.spatial_encoder_model.state_dict(),os.path.join(self.trainer.checkpoint_callback.dirpath, "spatial_encoder.pt"))
+                spatial_encoder_state = self.embedding_manager.spatial_encoder_model.state_dict()
+                torch.save(spatial_encoder_state, os.path.join(self.trainer.checkpoint_callback.dirpath, "spatial_encoder.pt"))
+                torch.save(
+                    spatial_encoder_state,
+                    os.path.join(self.trainer.checkpoint_callback.dirpath, f"spatial_encoder_gs-{artifact_step}.pt"),
+                )
+            if self.attention_lora_enabled:
+                attention_lora_state = self.attention_lora_state_dict()
+                torch.save(
+                    attention_lora_state,
+                    os.path.join(self.trainer.checkpoint_callback.dirpath, "attention_lora.pt"),
+                )
+                torch.save(
+                    attention_lora_state,
+                    os.path.join(self.trainer.checkpoint_callback.dirpath, f"attention_lora_gs-{artifact_step}.pt"),
+                )
             self.embedding_manager.save(os.path.join(self.trainer.checkpoint_callback.dirpath, "embeddings.pt"))
-            self.embedding_manager.save(os.path.join(self.trainer.checkpoint_callback.dirpath, f"embeddings_gs-{self.global_step}.pt"))
+            self.embedding_manager.save(os.path.join(self.trainer.checkpoint_callback.dirpath, f"embeddings_gs-{artifact_step}.pt"))
 
     def test(self):
         from torchvision.utils import save_image

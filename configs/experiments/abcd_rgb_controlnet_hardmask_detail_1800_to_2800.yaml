@@ -1,0 +1,67 @@
+# Continue the current 1800-step RGB ControlNet with deployment-aligned
+# hard-mask detail supervision. LAB post-processing and feathering are absent
+# from inference; the controller must learn color contrast and sharp structure.
+model:
+  base_learning_rate: 5.0e-5
+  params:
+    embedding_reg_weight: 0.0
+    attention_lora_rank: 4
+    attention_lora_alpha: 4.0
+    attention_lora_lr: 1.0e-5
+    rgb_control_lr: 5.0e-5
+    training_step_offset: 1800
+    rgb_reconstruction_weight: 0.01
+    rgb_reconstruction_start_step: 1800
+    rgb_reconstruction_ramp_steps: 100
+    rgb_reconstruction_max_t: 399
+    rgb_reconstruction_every_n_steps: 2
+    rgb_reconstruction_epsilon: 1.0e-3
+    rgb_reconstruction_contrast_threshold: 0.30
+    rgb_reconstruction_context_pixels: 12
+    rgb_reconstruction_use_original_target: true
+    rgb_delta_weight: 0.03
+    rgb_gradient_weight: 0.05
+    rgb_boundary_weight: 0.08
+    rgb_boundary_pixels: 2
+    personalization_config:
+      params:
+        num_vectors_per_token: 8
+        progressive_words: false
+        lightweight_spatial_encoder: false
+    unet_config:
+      params:
+        rgb_control_enabled: true
+        rgb_control_in_channels: 5
+        rgb_control_base_channels: 64
+        rgb_control_scales: [1.0, 0.75, 0.5, 0.25]
+        rgb_control_gate_dilation: 1
+
+data:
+  params:
+    # Avoid forking the already initialized tokenizer/model process. The local
+    # Python runtime has shown intermittent object corruption across workers.
+    num_workers: 0
+    train:
+      params:
+        native_patch: true
+        adaptive_crop_sizes: [64, 128, 256]
+        adaptive_crop_bbox_thresholds: [16, 48]
+        max_mask_bbox_side: 128
+    validation:
+      params:
+        native_patch: true
+        adaptive_crop_sizes: [64, 128, 256]
+        adaptive_crop_bbox_thresholds: [16, 48]
+        max_mask_bbox_side: 128
+
+lightning:
+  modelcheckpoint:
+    params:
+      every_n_train_steps: 25
+  callbacks:
+    image_logger:
+      params:
+        disabled: true
+  trainer:
+    max_steps: 1000
+    precision: 16

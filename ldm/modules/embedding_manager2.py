@@ -96,7 +96,11 @@ class EmbeddingManager(nn.Module):
 
                     token_params = torch.nn.Parameter(init_word_embedding.unsqueeze(0).repeat(num_vectors_per_token, 1),
                                                       requires_grad=True)
-                    self.initial_embeddings[placeholder_string] = torch.nn.Parameter(
+                    # self.initial_embeddings[placeholder_string] = torch.nn.Parameter(
+                    #     init_word_embedding.unsqueeze(0).repeat(num_vectors_per_token, 1),
+                    #     requires_grad=False
+                    # )
+                    self.initial_embeddings[name] = torch.nn.Parameter(
                         init_word_embedding.unsqueeze(0).repeat(num_vectors_per_token, 1), requires_grad=False)
                 else:
                     token_params = torch.nn.Parameter(
@@ -221,36 +225,18 @@ class EmbeddingManager(nn.Module):
         return self.string_to_param_dict.parameters()
 
     def embedding_to_coarse_loss(self):
-        if len(self.initial_embeddings) == 0:
-            raise RuntimeError(
-                "Embedding regularization requires an initializer embedding."
-            )
+        """Mean squared drift of every learned token from its initializer.
 
-        # In this project the trainable embeddings are keyed by anomaly name
-        # (for example, ``pcb+ACT-C``), while the frozen initializer is keyed
-        # by the placeholder token (``*``).  They therefore cannot be looked
-        # up with the same key.  Each anomaly embedding is regularized toward
-        # the shared placeholder initializer instead.
-        if len(self.initial_embeddings) != 1:
-            raise RuntimeError(
-                "Expected exactly one placeholder initializer for embedding "
-                f"regularization, got {len(self.initial_embeddings)}."
-            )
-
-        coarse = next(iter(self.initial_embeddings.values()))
+        The previous Gram-matrix mean allowed different token-vector drifts to
+        cancel through off-diagonal terms.  A scalar elementwise MSE measures
+        the quantity this regularizer is intended to constrain and has a
+        stable scale when ``num_vectors_per_token`` changes.
+        """
         losses = []
-        for optimized in self.string_to_param_dict.values():
-            coarse_on_device = coarse.detach().to(optimized.device)
-            if optimized.shape != coarse_on_device.shape:
-                raise RuntimeError(
-                    "Embedding and initializer shapes must match for "
-                    f"regularization, got {tuple(optimized.shape)} and "
-                    f"{tuple(coarse_on_device.shape)}."
-                )
-            difference = optimized - coarse_on_device
-            losses.append(difference @ difference.T)
+        for key, coarse in self.initial_embeddings.items():
+            optimized = self.string_to_param_dict[key]
+            losses.append((optimized - coarse.detach().to(optimized.device)).pow(2).mean())
 
         if not losses:
-            raise RuntimeError("No trainable anomaly embeddings were initialized.")
-
-        return torch.stack(losses, dim=0).mean(dim=0)
+            return next(self.parameters()).new_zeros(())
+        return torch.stack(losses).mean()

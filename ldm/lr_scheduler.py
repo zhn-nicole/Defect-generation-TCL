@@ -33,6 +33,45 @@ class LambdaWarmUpCosineScheduler:
         return self.schedule(n,**kwargs)
 
 
+class LambdaWarmUpHoldCosineScheduler:
+    """Linear warmup, constant peak hold, then cosine decay.
+
+    All learning-rate values are multipliers applied by ``LambdaLR`` to every
+    optimizer parameter group, preserving their relative LR ratios.
+    """
+    def __init__(self, warm_up_steps, hold_until_steps, lr_min, lr_max,
+                 lr_start, max_decay_steps, verbosity_interval=0):
+        assert 0 <= warm_up_steps <= hold_until_steps < max_decay_steps
+        self.warm_up_steps = int(warm_up_steps)
+        self.hold_until_steps = int(hold_until_steps)
+        self.lr_min = float(lr_min)
+        self.lr_max = float(lr_max)
+        self.lr_start = float(lr_start)
+        self.max_decay_steps = int(max_decay_steps)
+        self.verbosity_interval = int(verbosity_interval)
+        self.last_lr = self.lr_start
+
+    def schedule(self, n, **kwargs):
+        n = int(n)
+        if self.warm_up_steps > 0 and n < self.warm_up_steps:
+            lr = self.lr_start + (self.lr_max - self.lr_start) * n / self.warm_up_steps
+        elif n <= self.hold_until_steps:
+            lr = self.lr_max
+        else:
+            progress = (n - self.hold_until_steps) / (self.max_decay_steps - self.hold_until_steps)
+            progress = min(max(progress, 0.0), 1.0)
+            lr = self.lr_min + 0.5 * (self.lr_max - self.lr_min) * (
+                1.0 + np.cos(np.pi * progress)
+            )
+        self.last_lr = lr
+        if self.verbosity_interval > 0 and n % self.verbosity_interval == 0:
+            print(f"current step: {n}, lr-multiplier: {lr}")
+        return lr
+
+    def __call__(self, n, **kwargs):
+        return self.schedule(n, **kwargs)
+
+
 class LambdaWarmUpCosineScheduler2:
     """
     supports repeated iterations, configurable via lists
@@ -95,4 +134,3 @@ class LambdaLinearScheduler(LambdaWarmUpCosineScheduler2):
             f = self.f_min[cycle] + (self.f_max[cycle] - self.f_min[cycle]) * (self.cycle_lengths[cycle] - n) / (self.cycle_lengths[cycle])
             self.last_f = f
             return f
-

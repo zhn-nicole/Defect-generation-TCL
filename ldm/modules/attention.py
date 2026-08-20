@@ -168,13 +168,44 @@ class CrossAttention(nn.Module):
             nn.Dropout(dropout)
         )
 
+    def enable_lora(self, rank=4, alpha=4.0):
+        rank = int(rank)
+        if rank <= 0:
+            return
+        if hasattr(self, "lora_layers"):
+            return
+        self.lora_scale = float(alpha) / rank
+        self.lora_layers = nn.ModuleDict()
+        for name, layer in (
+            ("to_q", self.to_q),
+            ("to_k", self.to_k),
+            ("to_v", self.to_v),
+            ("to_out", self.to_out[0]),
+        ):
+            down = nn.Linear(layer.in_features, rank, bias=False)
+            up = nn.Linear(rank, layer.out_features, bias=False)
+            nn.init.kaiming_uniform_(down.weight, a=math.sqrt(5))
+            nn.init.zeros_(up.weight)
+            down = down.to(device=layer.weight.device, dtype=layer.weight.dtype)
+            up = up.to(device=layer.weight.device, dtype=layer.weight.dtype)
+            self.lora_layers[f"{name}_down"] = down
+            self.lora_layers[f"{name}_up"] = up
+
+    def _linear_with_lora(self, name, layer, x):
+        output = layer(x)
+        if hasattr(self, "lora_layers"):
+            output = output + self.lora_layers[f"{name}_up"](
+                self.lora_layers[f"{name}_down"](x)
+            ) * self.lora_scale
+        return output
+
     def forward(self, x, context=None, mask=None,weight_map=None,embedding_position=None):
         h = self.heads
 
-        q = self.to_q(x)  #((h*w)*c) -> ((h*w)*dim)
+        q = self._linear_with_lora("to_q", self.to_q, x)  #((h*w)*c) -> ((h*w)*dim)
         context = default(context, x)  #k*c->k*dim   (W*H)*c W*H=k
-        k = self.to_k(context)
-        v = self.to_v(context)
+        k = self._linear_with_lora("to_k", self.to_k, context)
+        v = self._linear_with_lora("to_v", self.to_v, context)
         q, k, v = map(lambda t: rearrange(t, 'b n (h d) -> (b h) n d', h=h), (q, k, v))
 
         sim = einsum('b i d, b j d -> b i j', q, k) * self.scale
@@ -192,7 +223,8 @@ class CrossAttention(nn.Module):
         attn = sim.softmax(dim=-1)
         out = einsum('b i j, b j d -> b i d', attn, v)
         out = rearrange(out, '(b h) n d -> b n (h d)', h=h)
-        return self.to_out(out)
+        out = self._linear_with_lora("to_out", self.to_out[0], out)
+        return self.to_out[1](out)
 
 
 class BasicTransformerBlock(nn.Module):

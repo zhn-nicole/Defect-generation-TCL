@@ -2,10 +2,10 @@ import argparse, os, sys, datetime, glob, importlib, csv
 
 # Zero-argument defaults for the dedicated RTX 4090 server checkout.  Keep
 # local/other checkouts on the original explicit-argument behavior.
-SERVER_PROJECT_ROOT = "/data2/autorepair/ruanzhifeng/wangkai/anomalydiffusion-master"
+SERVER_PROJECT_ROOT = "/home/user/project/anomalydiffusion-master"
 IS_CONFIGURED_SERVER = os.path.abspath(os.path.dirname(__file__)) == SERVER_PROJECT_ROOT
 if IS_CONFIGURED_SERVER:
-    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "4")
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
 import numpy as np
 import time
@@ -61,7 +61,7 @@ def get_parser(**parser_kwargs):
 
     parser = argparse.ArgumentParser(**parser_kwargs)
     project_root = SERVER_PROJECT_ROOT if IS_CONFIGURED_SERVER else os.path.abspath(os.path.dirname(__file__))
-    mvtec_v2 = os.path.join(project_root, "data", "mvtec_act_50x_actc")
+    mvtec_v2 = os.path.join(project_root, "data", "mvtec_v2")
     mvtec_default = mvtec_v2 if os.path.isdir(os.path.join(mvtec_v2, "pcb")) else os.path.join(project_root, "data", "mvtec")
     server_base_configs = [
         os.path.join(project_root, "configs", "latent-diffusion", "txt2img-1p4B-finetune-encoder+embedding.yaml"),
@@ -123,6 +123,18 @@ def get_parser(**parser_kwargs):
         help="whether use ht encoder",
     )
     parser.add_argument(
+        "--rgb_control_training",
+        action="store_true",
+        default=False,
+        help="freeze the retained EA/ES/LoRA state and train only the latent RGB ControlNet",
+    )
+    parser.add_argument(
+        "--rgb_control_init_checkpoint",
+        type=str,
+        default="",
+        help="continue RGB ControlNet training from an independently saved controller checkpoint",
+    )
+    parser.add_argument(
         "--low_vram",
         action="store_true", default=False,
         help="Keep frozen LDM components in fp16 for 8 GB GPUs",
@@ -134,8 +146,20 @@ def get_parser(**parser_kwargs):
     )
     parser.add_argument(
         "--run_dir_name",
-        type=str, default="anomaly-4090-native-6000" if IS_CONFIGURED_SERVER else "anomaly-checkpoints",
+        type=str, default="anomaly-4090-native-masknorm-3000-v2" if IS_CONFIGURED_SERVER else "anomaly-checkpoints",
         help="subdirectory under --logdir used for this training run",
+    )
+    parser.add_argument(
+        "--anomaly_init_checkpoint_dir",
+        type=str,
+        default="",
+        help="initialize embedding, spatial encoder, and optional attention LoRA from this directory",
+    )
+    parser.add_argument(
+        "--anomaly_init_checkpoint_step",
+        type=int,
+        default=None,
+        help="global anomaly checkpoint step loaded from --anomaly_init_checkpoint_dir",
     )
     parser.add_argument(
         "-n",
@@ -221,7 +245,7 @@ def get_parser(**parser_kwargs):
         type=str2bool,
         nargs="?",
         const=True,
-        default=True,
+        default=False,
         help="scale base-lr by ngpu * batch_size * n_accumulate",
     )
 
@@ -506,7 +530,7 @@ class ImageLogger(Callback):
     def log_img(self, pl_module, batch, batch_idx, split="train"):
         check_idx = batch_idx if self.log_on_batch_idx else pl_module.global_step
         # print(check_idx,self.batch_freq,split)
-        if ((self.check_frequency(check_idx) or split=='val') and  # batch_idx % self.batch_freq == 0
+        if ((self.check_frequency(check_idx) or split == "val") and
                 hasattr(pl_module, "log_images") and
                 callable(pl_module.log_images) and
                 self.max_images > 0):
@@ -695,10 +719,26 @@ if __name__ == "__main__":
             model = instantiate_from_config(config.model)
         if opt.low_vram:
             model.enable_low_vram()
-        if opt.spatial_encoder_embedding:
+        if opt.rgb_control_training:
+            model.prepare_spatial_encoder(optimze_together=True, data_enhance=False)
+        elif opt.spatial_encoder_embedding:
             model.prepare_spatial_encoder(optimze_together=True,data_enhance=opt.data_enhance)
         elif opt.spatial_encoder:
             model.prepare_spatial_encoder()
+        if opt.anomaly_init_checkpoint_dir:
+            if opt.anomaly_init_checkpoint_step is None:
+                parser.error(
+                    "--anomaly_init_checkpoint_step is required with "
+                    "--anomaly_init_checkpoint_dir"
+                )
+            model.load_anomaly_training_state(
+                opt.anomaly_init_checkpoint_dir,
+                opt.anomaly_init_checkpoint_step,
+            )
+        if opt.rgb_control_training:
+            model.prepare_rgb_controlnet(train=True)
+            if opt.rgb_control_init_checkpoint:
+                model.load_rgb_controlnet(opt.rgb_control_init_checkpoint)
         if opt.test_dataset:
             model.prepare_test_dataset(opt.sample_name,opt.anomaly_name)
         if opt.attention_mask:
@@ -727,8 +767,18 @@ if __name__ == "__main__":
                     "save_dir": logdir,
                 }
             },
+            "csv": {
+                "target": "pytorch_lightning.loggers.CSVLogger",
+                "params": {
+                    "name": "csv",
+                    "save_dir": logdir,
+                }
+            },
         }
-        default_logger_cfg = default_logger_cfgs["tensorboard"]
+        # TensorBoard's pure-Python CRC writer can fail while the callback is
+        # logging every validation batch. CSV keeps metrics durable without
+        # involving that event writer; configs may still explicitly override it.
+        default_logger_cfg = default_logger_cfgs["csv"]
         if "logger" in lightning_config:
             logger_cfg = lightning_config.logger
         else:
@@ -834,10 +884,14 @@ if __name__ == "__main__":
         trainer_kwargs["max_steps"] = trainer_opt.max_steps
         trainer = Trainer.from_argparse_args(trainer_opt, **trainer_kwargs)
         trainer.logdir = logdir  ###
-        if opt.spatial_encoder_embedding:
+        if opt.rgb_control_training or opt.spatial_encoder_embedding:
             config.data.params.train.params.mvtec_path = opt.mvtec_path
             config.data.params.train.target = 'ldm.data.personalized.Personalized_mvtec_encoder'
-            config.data.params.train.params.data_enhance = opt.data_enhance and not opt.native_patch_training
+            config.data.params.train.params.data_enhance = (
+                not opt.rgb_control_training
+                and opt.data_enhance
+                and not opt.native_patch_training
+            )
             if opt.native_patch_training:
                 config.data.params.train.params.native_patch = True
                 config.data.params.train.params.use_all_anomalies = True
@@ -898,6 +952,14 @@ if __name__ == "__main__":
 
         # allow checkpointing via USR1
         def melk(*args, **kwargs):
+            # A POSIX signal handler can run in the middle of a module forward.
+            # Calling trainer.save_checkpoint() re-entrantly has corrupted
+            # module access during long PCB runs. Normal validation/step
+            # checkpoints remain enabled; ignore asynchronous USR1 requests.
+            if args:
+                print("Ignoring asynchronous SIGUSR1 checkpoint request; "
+                      "the regular checkpoint callback remains active.")
+                return
             # run all checkpoint hooks
             if trainer.global_rank == 0:
                 print("Summoning checkpoint.")

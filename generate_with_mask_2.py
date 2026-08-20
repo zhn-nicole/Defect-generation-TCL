@@ -76,6 +76,10 @@ GENERATION_DEFAULTS = {
     "autocast": False,
     "low_vram": False,
 
+    # Optional RGB ControlNet checkpoint saved alongside the anomaly model.
+    "rgb_controlnet": False,
+    "rgb_controlnet_path": "",
+
     # DefectFill-style Low-Fidelity Selection. Hungarian matching chooses the
     # normal-image/mask pair; LFS then chooses the strongest generated result
     # among multiple noise initializations for that fixed pair.
@@ -305,6 +309,12 @@ if __name__ == "__main__":
                         help="use CUDA autocast during generation; disabled by default to avoid fp16 artifacts")
     parser.add_argument("--low_vram", action=argparse.BooleanOptionalAction, default=GENERATION_DEFAULTS["low_vram"],
                         help="enable the project's low-VRAM mode during generation")
+    parser.add_argument("--rgb_controlnet", action=argparse.BooleanOptionalAction,
+                        default=GENERATION_DEFAULTS["rgb_controlnet"],
+                        help="load and use an RGB ControlNet checkpoint")
+    parser.add_argument("--rgb_controlnet_path", type=str,
+                        default=GENERATION_DEFAULTS["rgb_controlnet_path"],
+                        help="RGB ControlNet file; defaults to checkpoint_dir/rgb_controlnet.pt")
     parser.add_argument("--lfs_enabled", action=argparse.BooleanOptionalAction,
                         default=GENERATION_DEFAULTS["lfs_enabled"],
                         help="select the highest masked-region LPIPS candidate for each Hungarian pair")
@@ -333,6 +343,11 @@ if __name__ == "__main__":
         os.path.join(opt.checkpoint_dir, 'spatial_encoder.pt'),
         os.path.join(opt.checkpoint_dir, 'embeddings.pt'),
     ]
+    rgb_controlnet_path = opt.rgb_controlnet_path or os.path.join(
+        opt.checkpoint_dir, 'rgb_controlnet.pt'
+    )
+    if opt.rgb_controlnet:
+        required_checkpoints.append(rgb_controlnet_path)
     missing_checkpoints = [path for path in required_checkpoints if not os.path.isfile(path)]
     if missing_checkpoints:
         parser.error(
@@ -395,6 +410,9 @@ if __name__ == "__main__":
     ckpt = torch.load(os.path.join(opt.checkpoint_dir, 'spatial_encoder.pt'))
     model.embedding_manager.spatial_encoder_model.load_state_dict(ckpt)
     model.embedding_manager.load(os.path.join(opt.checkpoint_dir, 'embeddings.pt'))
+    if opt.rgb_controlnet:
+        model.prepare_rgb_controlnet(train=False)
+        model.load_rgb_controlnet(rgb_controlnet_path)
     dataset = Positive_sample_with_generated_mask(
         opt.data_root, sample_name, anomaly_name, repeats=1, size=256, set='train',
         per_image_tokens=False, native_patch=opt.native_patch,
@@ -490,7 +508,7 @@ if __name__ == "__main__":
                         if opt.preserve_background or opt.native_patch:
                             # Diffusion/VAE reconstruction can change the whole image slightly.
                             # Keep only the synthesized pixels inside the existing defect mask.
-                            binary_mask = mask[i].to(generated.dtype).unsqueeze(0)
+                            binary_mask = (mask[i].unsqueeze(0) > 0.5).to(generated.dtype)
                             composed = generated * binary_mask + ori_images[i] * (1.0 - binary_mask)
                             save_image((generated + 1) / 2,
                                        os.path.join(save_dir, 'raw-image', '%d.%s' % (cnt, output_ext)), normalize=False)
@@ -555,6 +573,9 @@ if __name__ == "__main__":
                             'lfs_scores': lfs_scores,
                             'lfs_crop_padding': opt.lfs_crop_padding,
                             'lfs_min_crop_size': opt.lfs_min_crop_size,
+                            'rgb_controlnet': opt.rgb_controlnet,
+                            'rgb_controlnet_path': rgb_controlnet_path if opt.rgb_controlnet else None,
+                            'composition': 'binary_mask',
                         }
                         with open(os.path.join(save_dir, 'metadata', '%d.json' % cnt), 'w', encoding='utf-8') as f:
                             json.dump(metadata, f, ensure_ascii=False, indent=2)
