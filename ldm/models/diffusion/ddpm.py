@@ -27,6 +27,12 @@ from ldm.modules.distributions.distributions import normal_kl, DiagonalGaussianD
 from ldm.models.autoencoder import VQModelInterface, IdentityFirstStage, AutoencoderKL
 from ldm.modules.diffusionmodules.util import make_beta_schedule, extract_into_tensor, noise_like
 from ldm.models.diffusion.ddim import DDIMSampler
+from ldm.modules.attention_lora import (
+    inject_unet_attention_lora,
+    iter_lora_parameters,
+    load_unet_attention_lora,
+    save_unet_attention_lora,
+)
 #from ldm.models.vit import VisionTransformer as VIT
 import random
 __conditioning_keys__ = {'concat': 'c_concat',
@@ -67,6 +73,8 @@ class DDPM(pl.LightningModule):
                  given_betas=None,
                  original_elbo_weight=0.,
                  embedding_reg_weight=0.,
+                 defect_loss_weight=0.,
+                 defect_loss_warmup_steps=0,
                  unfreeze_model=False,
                  model_lr=0.,
                  v_posterior=0.,  # weight for choosing posterior variance as sigma = (1-v) * beta_tilde + v * beta
@@ -106,6 +114,12 @@ class DDPM(pl.LightningModule):
         self.original_elbo_weight = original_elbo_weight
         self.l_simple_weight = l_simple_weight
         self.embedding_reg_weight = embedding_reg_weight
+        self.defect_loss_weight = float(defect_loss_weight)
+        self.defect_loss_warmup_steps = int(defect_loss_warmup_steps)
+        if self.defect_loss_weight < 0:
+            raise ValueError("defect_loss_weight must be non-negative")
+        if self.defect_loss_warmup_steps < 0:
+            raise ValueError("defect_loss_warmup_steps must be non-negative")
         self.mask_downsample_mode = mask_downsample_mode
         self.mask_downsample_threshold = float(mask_downsample_threshold)
         if self.mask_downsample_mode not in {"interpolate", "hybrid_maxpool"}:
@@ -465,6 +479,12 @@ class LatentDiffusion(DDPM):
         self.test_dataset=False
         self.attention_mask=False
         self.log_loss=False
+        self.unet_attention_lora = False
+        self.unet_attention_lora_rank = 0
+        self.unet_attention_lora_alpha = 0.0
+        self.unet_attention_lora_dropout = 0.0
+        self.unet_attention_lora_lr = 0.0
+        self.unet_attention_lora_warmup_steps = 0
         self.num_timesteps_cond = default(num_timesteps_cond, 1)
         self.scale_by_std = scale_by_std
         assert self.num_timesteps_cond <= kwargs['timesteps']
@@ -551,6 +571,55 @@ class LatentDiffusion(DDPM):
         if data_enhance:
             from utils import random_transform
             self.data_enhance=random_transform()
+
+    def prepare_unet_attention_lora(self, rank=8, alpha=16.0, dropout=0.1,
+                                    learning_rate=2e-4, warmup_steps=100, checkpoint_path=None,
+                                    freeze_condition=True):
+        """Train only LoRA adapters over every U-Net self/cross-attention projection."""
+        if learning_rate <= 0:
+            raise ValueError("U-Net Attention LoRA learning rate must be positive")
+        if warmup_steps < 0:
+            raise ValueError("U-Net Attention LoRA warmup steps must be non-negative")
+
+        # G1 freezes the pretrained generator, VAE, text encoder and existing
+        # EA/ES. Only the newly injected low-rank matrices remain trainable.
+        self.first_stage_model.requires_grad_(False)
+        self.cond_stage_model.requires_grad_(False)
+        self.model.requires_grad_(False)
+        if freeze_condition:
+            self.embedding_manager.requires_grad_(False)
+
+        stats = inject_unet_attention_lora(
+            self.model.diffusion_model,
+            rank=rank,
+            alpha=alpha,
+            dropout=dropout,
+        )
+        lora_params = list(iter_lora_parameters(self.model.diffusion_model))
+        for parameter in lora_params:
+            parameter.requires_grad_(True)
+
+        self.unet_attention_lora = True
+        self.unet_attention_lora_rank = int(rank)
+        self.unet_attention_lora_alpha = float(alpha)
+        self.unet_attention_lora_dropout = float(dropout)
+        self.unet_attention_lora_lr = float(learning_rate)
+        self.unet_attention_lora_warmup_steps = int(warmup_steps)
+
+        if checkpoint_path:
+            checkpoint = load_unet_attention_lora(self.model.diffusion_model, checkpoint_path)
+            print(
+                f"Loaded U-Net Attention LoRA from {checkpoint_path} "
+                f"(rank={checkpoint.get('rank')}, alpha={checkpoint.get('alpha')})"
+            )
+        trainable = sum(parameter.numel() for parameter in lora_params)
+        print(
+            "Prepared full U-Net Attention LoRA: "
+            f"blocks={stats['transformer_blocks']}, projections={stats['projections']}, "
+            f"rank={rank}, alpha={alpha}, dropout={dropout}, "
+            f"trainable_parameters={trainable}, lr={learning_rate}, warmup_steps={warmup_steps}"
+        )
+        return stats
 
     def enable_low_vram(self):
         """Store frozen diffusion components in fp16 while trainable adapters stay fp32."""
@@ -1259,12 +1328,34 @@ class LatentDiffusion(DDPM):
             target = noise
         else:
             raise NotImplementedError()
+        loss_elementwise = self.get_loss(model_output, target, mean=False)
+        loss_defect = None
         if mask is not None:
-            # model_output=model_output*(1-mask)
-            # target=target*(1-mask)
-            model_output = model_output * mask
-            target = target * mask
-        loss_simple = self.get_loss(model_output, target, mean=False).mean([1, 2, 3])
+            defect_mask = mask.to(dtype=loss_elementwise.dtype)
+            if defect_mask.shape[1] == 1 and loss_elementwise.shape[1] != 1:
+                defect_mask = defect_mask.expand_as(loss_elementwise)
+
+            # DefectFill-style defect loss: average only over valid defect
+            # pixels.  The legacy implementation multiplied both tensors by
+            # the mask and then averaged over the complete latent grid, which
+            # made the gradient shrink in proportion to the defect area.
+            if self.defect_loss_weight > 0:
+                mask_mass = defect_mask.sum(dim=(1, 2, 3))
+                valid_mask = (mask_mass > 0).to(loss_elementwise.dtype)
+                per_sample_defect_loss = (
+                    (loss_elementwise * defect_mask).sum(dim=(1, 2, 3))
+                    / mask_mass.clamp_min(1.0)
+                )
+                loss_defect = (
+                    (per_sample_defect_loss * valid_mask).sum()
+                    / valid_mask.sum().clamp_min(1.0)
+                )
+
+            # Preserve the original masked diffusion objective for backwards
+            # compatibility.  Defect loss is added as an independent term.
+            loss_elementwise = loss_elementwise * defect_mask
+
+        loss_simple = loss_elementwise.mean([1, 2, 3])
         loss_dict.update({f'{prefix}/loss_simple': loss_simple.mean()})
         #print(self.logvar)
         logvar_t = self.logvar[t].to(self.device)
@@ -1276,10 +1367,25 @@ class LatentDiffusion(DDPM):
 
         loss = self.l_simple_weight * loss.mean()
 
-        loss_vlb = self.get_loss(model_output, target, mean=False).mean(dim=(1, 2, 3))
+        loss_vlb = loss_elementwise.mean(dim=(1, 2, 3))
         loss_vlb = (self.lvlb_weights[t] * loss_vlb).mean()
         loss_dict.update({f'{prefix}/loss_vlb': loss_vlb})
         loss += (self.original_elbo_weight * loss_vlb)
+
+        if loss_defect is not None:
+            warmup_scale = 1.0
+            if self.training and self.defect_loss_warmup_steps > 0:
+                warmup_scale = min(
+                    1.0,
+                    (float(self.global_step) + 1.0) / self.defect_loss_warmup_steps,
+                )
+            effective_defect_weight = self.defect_loss_weight * warmup_scale
+            loss += effective_defect_weight * loss_defect
+            loss_dict.update({
+                f'{prefix}/loss_defect': loss_defect,
+                f'{prefix}/defect_loss_weight': loss_defect.new_tensor(effective_defect_weight),
+                f'{prefix}/defect_mask_ratio': mask.float().mean(),
+            })
         loss_dict.update({f'{prefix}/loss': loss})
 
         if self.embedding_reg_weight > 0:
@@ -1641,6 +1747,22 @@ class LatentDiffusion(DDPM):
         return gen_img
     def configure_optimizers(self):
         lr = self.learning_rate
+        if self.unet_attention_lora:
+            params = list(iter_lora_parameters(self.model.diffusion_model))
+            if not params:
+                raise RuntimeError("U-Net Attention LoRA is enabled but has no trainable parameters")
+            optimizer = torch.optim.AdamW(params, lr=self.unet_attention_lora_lr)
+            if self.unet_attention_lora_warmup_steps <= 0:
+                return optimizer
+            warmup_steps = self.unet_attention_lora_warmup_steps
+            scheduler = LambdaLR(
+                optimizer,
+                lr_lambda=lambda step: min(1.0, float(step + 1) / float(warmup_steps)),
+            )
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {"scheduler": scheduler, "interval": "step", "frequency": 1},
+            }
         if self.spatial_encoder_and_embedding:
             params = [
                 {'params': list(self.embedding_manager.embedding_parameters()), 'lr': lr},
@@ -1729,6 +1851,22 @@ class LatentDiffusion(DDPM):
             self.embedding_manager.save(os.path.join(save_dir, f"embeddings_gs-{self.global_step}.pt"))
             return
         if os.path.isdir(self.trainer.checkpoint_callback.dirpath):
+            if self.unet_attention_lora:
+                lora_dir = self.trainer.checkpoint_callback.dirpath
+                save_unet_attention_lora(
+                    self.model.diffusion_model,
+                    os.path.join(lora_dir, "unet_attention_lora.pt"),
+                    self.unet_attention_lora_rank,
+                    self.unet_attention_lora_alpha,
+                    self.unet_attention_lora_dropout,
+                )
+                save_unet_attention_lora(
+                    self.model.diffusion_model,
+                    os.path.join(lora_dir, f"unet_attention_lora_gs-{self.global_step}.pt"),
+                    self.unet_attention_lora_rank,
+                    self.unet_attention_lora_alpha,
+                    self.unet_attention_lora_dropout,
+                )
             if self.spatial_encoder:
                 torch.save(self.embedding_manager.spatial_encoder_model.state_dict(),os.path.join(self.trainer.checkpoint_callback.dirpath, "spatial_encoder.pt"))
             self.embedding_manager.save(os.path.join(self.trainer.checkpoint_callback.dirpath, "embeddings.pt"))

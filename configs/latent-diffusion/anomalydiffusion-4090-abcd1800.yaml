@@ -6,6 +6,11 @@ model:
   base_learning_rate: 5.0e-4
   params:
     embedding_reg_weight: 2.0e-6
+    # Area-normalized masked noise loss. Start conservatively because the
+    # legacy masked loss is retained and this term especially amplifies small
+    # defects. The first 200 optimizer steps linearly warm up to 0.05.
+    defect_loss_weight: 0.05
+    defect_loss_warmup_steps: 200
     mask_downsample_mode: hybrid_maxpool
     mask_downsample_threshold: 0.5
     spatial_condition_mode: masked_image
@@ -47,4 +52,4 @@ lightning:
     precision: 32
     accumulate_grad_batches: 1
     benchmark: true
-    max_steps: 1500
+    max_steps: 1000

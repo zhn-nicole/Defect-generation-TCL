@@ -5,7 +5,7 @@
 - 训练学习率 `5e-4`（使用 `--scale_lr False`）；
 - embedding 正则权重 `2e-6`；
 - mask 插值与 MaxPool 混合下采样，降低小缺陷在潜空间消失的概率；
-- native-patch 训练，默认最大训练步数 1500；
+- native-patch 训练，默认最大训练步数 1000；
 - mask 引导的 Hungarian 全局匹配；
 - 小/中/大缺陷默认生成比例 `85% / 10% / 5%`；
 - DefectFill 风格 LFS，在同一匹配对的多个候选中选择 masked-LPIPS 最大者；
@@ -47,10 +47,10 @@ CUDA_VISIBLE_DEVICES=<GPU_ID> python main.py \
   --no-test True \
   --actual_resume models/ldm/text2img-large/model.ckpt \
   --mvtec_path <DATA_ROOT> \
-  --run_dir_name anomaly-abcd1800-1500-lr5e4-reg2e6-hybridpool \
+  --run_dir_name anomaly-abcd1800-defectloss005-1000 \
   --gpus "0," \
   --precision 32 \
-  --max_steps 1500 \
+  --max_steps 1000 \
   --scale_lr False \
   --init_word anomaly
 ```
@@ -58,7 +58,7 @@ CUDA_VISIBLE_DEVICES=<GPU_ID> python main.py \
 训练权重保存在：
 
 ```text
-logs/anomaly-abcd1800-1500-lr5e4-reg2e6-hybridpool/checkpoints/
+logs/anomaly-abcd1800-defectloss005-1000/checkpoints/
 ├── embeddings.pt
 └── spatial_encoder.pt
 ```
@@ -77,7 +77,7 @@ python generate_with_mask_2.py \
   --data_root <DATA_ROOT> \
   --sample_name pcb \
   --anomaly_name ACT-C \
-  --checkpoint_dir logs/anomaly-abcd1800-1500-lr5e4-reg2e6-hybridpool/checkpoints \
+  --checkpoint_dir logs/anomaly-abcd1800-defectloss005-1000/checkpoints \
   --config configs/latent-diffusion/anomalydiffusion-4090-abcd1800.yaml \
   --base_config configs/latent-diffusion/txt2img-1p4B-finetune-encoder+embedding.yaml \
   --actual_resume models/ldm/text2img-large/model.ckpt \

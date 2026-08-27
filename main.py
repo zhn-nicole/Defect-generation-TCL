@@ -122,6 +122,17 @@ def get_parser(**parser_kwargs):
         action="store_true",default=False,
         help="whether use ht encoder",
     )
+    parser.add_argument("--spatial_encoder_ckpt", type=str, default="",
+                        help="initialize ES from an existing spatial_encoder.pt")
+    parser.add_argument("--unet_attention_lora", action="store_true", default=False,
+                        help="train LoRA in every U-Net self/cross-attention q/k/v/out projection")
+    parser.add_argument("--unet_attention_lora_rank", type=int, default=8)
+    parser.add_argument("--unet_attention_lora_alpha", type=float, default=16.0)
+    parser.add_argument("--unet_attention_lora_dropout", type=float, default=0.1)
+    parser.add_argument("--unet_attention_lora_lr", type=float, default=2e-4)
+    parser.add_argument("--unet_attention_lora_warmup_steps", type=int, default=100)
+    parser.add_argument("--unet_attention_lora_ckpt", type=str, default="",
+                        help="optional adapter checkpoint used to resume/initialize LoRA")
     parser.add_argument(
         "--low_vram",
         action="store_true", default=False,
@@ -699,6 +710,26 @@ if __name__ == "__main__":
             model.prepare_spatial_encoder(optimze_together=True,data_enhance=opt.data_enhance)
         elif opt.spatial_encoder:
             model.prepare_spatial_encoder()
+        if opt.spatial_encoder_ckpt:
+            if not model.spatial_encoder:
+                parser.error("--spatial_encoder_ckpt requires --spatial_encoder_embedding or --spatial_encoder")
+            if not os.path.isfile(opt.spatial_encoder_ckpt):
+                parser.error("spatial encoder checkpoint not found: " + opt.spatial_encoder_ckpt)
+            spatial_state = torch.load(opt.spatial_encoder_ckpt, map_location="cpu", weights_only=False)
+            model.embedding_manager.spatial_encoder_model.load_state_dict(spatial_state)
+            print("Loaded spatial encoder from " + opt.spatial_encoder_ckpt)
+        if opt.unet_attention_lora:
+            if opt.unet_attention_lora_ckpt and not os.path.isfile(opt.unet_attention_lora_ckpt):
+                parser.error("U-Net Attention LoRA checkpoint not found: " + opt.unet_attention_lora_ckpt)
+            model.prepare_unet_attention_lora(
+                rank=opt.unet_attention_lora_rank,
+                alpha=opt.unet_attention_lora_alpha,
+                dropout=opt.unet_attention_lora_dropout,
+                learning_rate=opt.unet_attention_lora_lr,
+                warmup_steps=opt.unet_attention_lora_warmup_steps,
+                checkpoint_path=opt.unet_attention_lora_ckpt or None,
+                freeze_condition=True,
+            )
         if opt.test_dataset:
             model.prepare_test_dataset(opt.sample_name,opt.anomaly_name)
         if opt.attention_mask:

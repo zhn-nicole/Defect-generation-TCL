@@ -223,6 +223,49 @@ def _mask_size_record(mask_path, small_threshold=0.005, large_threshold=0.029,
     }
 
 
+def _assign_mask_size_buckets(records, mask_files, mode='quantile'):
+    """Assign deterministic small/medium/large labels to mask records.
+
+    Quantile mode ranks the complete mask library by full-image area ratio and
+    splits it into thirds. When the count is not divisible by three, the
+    largest bucket receives the remainder (for D193: 64/64/65). File names are
+    used as a stable tie-break for masks with identical areas.
+
+    Threshold mode preserves the archived fixed area-ratio labels already
+    assigned by ``_mask_size_record``.
+    """
+    if mode == 'thresholds':
+        return records
+    if mode != 'quantile':
+        raise ValueError(
+            f"size_bucket_mode must be 'quantile' or 'thresholds', got {mode!r}"
+        )
+
+    count = len(records)
+    if count == 0:
+        return records
+    order = sorted(
+        range(count),
+        key=lambda idx: (
+            records[idx]['mask_area_ratio'],
+            records[idx]['mask_area_pixels'],
+            os.path.basename(mask_files[idx]),
+        ),
+    )
+    small_end = count // 3
+    medium_end = 2 * (count // 3)
+    for rank, record_idx in enumerate(order):
+        if rank < small_end:
+            bucket = 'small'
+        elif rank < medium_end:
+            bucket = 'medium'
+        else:
+            bucket = 'large'
+        records[record_idx]['size_bucket'] = bucket
+        records[record_idx]['size_rank'] = rank
+    return records
+
+
 def _ratio_quotas(total_samples, ratios):
     """Convert ratios into exact integer quotas using largest remainders."""
     names = ('small', 'medium', 'large')
@@ -245,6 +288,7 @@ def _build_size_stratified_hungarian_assignments(
         mask_files, reference_files, normal_files, total_samples,
         ratios, small_threshold=0.005, large_threshold=0.029,
         safe_bbox_max=192, score_size=24, reuse_penalty=2.0,
+        size_bucket_mode='quantile', safe_masks_only=True,
         seed=23, shuffle_masks=True):
     """Run independent Hungarian assignment for small/medium/large masks."""
     if float(small_threshold) >= float(large_threshold):
@@ -260,8 +304,17 @@ def _build_size_stratified_hungarian_assignments(
         )
         for path in mask_files
     ]
+    records = _assign_mask_size_buckets(
+        records,
+        mask_files,
+        mode=size_bucket_mode,
+    )
     bucket_indices = {
-        name: [idx for idx, record in enumerate(records) if record['size_bucket'] == name]
+        name: [
+            idx for idx, record in enumerate(records)
+            if record['size_bucket'] == name
+            and (not safe_masks_only or record['generation_safe'])
+        ]
         for name in ('small', 'medium', 'large')
     }
     quotas = _ratio_quotas(total_samples, ratios)
@@ -327,7 +380,7 @@ def _build_size_stratified_hungarian_assignments(
         emitted[selected] += 1
     assignments = interleaved
     print(
-        "Size-stratified Hungarian quotas: "
+        f"Size-stratified Hungarian quotas ({size_bucket_mode} buckets): "
         + ", ".join(
             f"{name}={quotas[name]} (library={len(bucket_indices[name])})"
             for name in ('small', 'medium', 'large')
@@ -567,6 +620,10 @@ class Personalized_mvtec_encoder(Dataset):
                  random_mask=False,
                  native_patch=False,
                  use_all_anomalies=False,
+                 size_bucket_mode='quantile',
+                 small_area_threshold=0.005,
+                 large_area_threshold=0.029,
+                 safe_bbox_max=192,
                  **kwargs
                  ):
         self.data_enhance=None
@@ -600,6 +657,31 @@ class Personalized_mvtec_encoder(Dataset):
             mask_files.sort(key=_numbered_filename_key)
             img_files=[os.path.join(img_path,file_name) for file_name in img_files]
             mask_files=[os.path.join(mask_path,file_name) for file_name in mask_files]
+            mask_size_records = [
+                _mask_size_record(
+                    path,
+                    small_threshold=small_area_threshold,
+                    large_threshold=large_area_threshold,
+                    safe_bbox_max=safe_bbox_max,
+                )
+                for path in mask_files
+            ]
+            mask_size_records = _assign_mask_size_buckets(
+                mask_size_records,
+                mask_files,
+                mode=size_bucket_mode,
+            )
+            bucket_counts = {
+                name: sum(
+                    record['size_bucket'] == name
+                    for record in mask_size_records
+                )
+                for name in ('small', 'medium', 'large')
+            }
+            print(
+                f"Training mask size buckets ({size_bucket_mode}): "
+                + ", ".join(f"{name}={bucket_counts[name]}" for name in ('small', 'medium', 'large'))
+            )
             for idx in range(len(img_files)):
                 if set=='train' and not use_all_anomalies and idx>len(img_files)//3:
                     break
@@ -629,7 +711,12 @@ class Personalized_mvtec_encoder(Dataset):
                 mask = mask / 255.0
                 mask[mask < 0.5] = 0
                 mask[mask >= 0.5] = 1
-                self.data.append((image,mask,sample_name+'+'+anomaly_name))
+                self.data.append((
+                    image,
+                    mask,
+                    sample_name+'+'+anomaly_name,
+                    mask_size_records[idx],
+                ))
 
         self.num_images = len(self.data)
         self._length = self.num_images
@@ -678,6 +765,13 @@ class Personalized_mvtec_encoder(Dataset):
             mask=self.data[idx][1]
         example["caption"] = text
         example["image"] = image
+        size_record = self.data[idx][3]
+        example["defect_size"] = size_record["size_bucket"]
+        example["mask_area_pixels"] = np.int64(size_record["mask_area_pixels"])
+        example["mask_area_ratio"] = np.float32(size_record["mask_area_ratio"])
+        example["mask_bbox_width"] = np.int64(size_record["mask_bbox_width"])
+        example["mask_bbox_height"] = np.int64(size_record["mask_bbox_height"])
+        example["generation_safe"] = np.bool_(size_record["generation_safe"])
         example["mask"] = mask
         example["name"]=self.data[idx][2]
         return example
@@ -801,7 +895,9 @@ class Positive_sample_with_generated_mask(Dataset):
                  large_sample_ratio=0.05,
                  small_area_threshold=0.005,
                  large_area_threshold=0.029,
+                 size_bucket_mode='quantile',
                  safe_bbox_max=192,
+                 safe_masks_only=True,
                  **kwargs
                  ):
         self.name=sample_name + '+' + anomaly_name
@@ -865,6 +961,7 @@ class Positive_sample_with_generated_mask(Dataset):
         self.seed=int(seed)
         self.placement_search=bool(placement_search)
         self.placement_stride=max(1, int(placement_stride))
+        self.safe_masks_only=bool(safe_masks_only)
         self.missing_reference_count=sum(1 for path in self.reference_files if not path)
         if self.placement_search and self.missing_reference_count:
             print(
@@ -896,7 +993,9 @@ class Positive_sample_with_generated_mask(Dataset):
                     },
                     small_threshold=float(small_area_threshold),
                     large_threshold=float(large_area_threshold),
+                    size_bucket_mode=str(size_bucket_mode),
                     safe_bbox_max=int(safe_bbox_max),
+                    safe_masks_only=self.safe_masks_only,
                     score_size=int(hungarian_score_size),
                     reuse_penalty=float(hungarian_reuse_penalty),
                     seed=self.seed,

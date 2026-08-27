@@ -55,6 +55,7 @@ class EmbeddingManager(nn.Module):
         self.return_position=return_position
         self.lightweight_spatial_encoder = lightweight_spatial_encoder
         self.spatial_encoder = False
+        self.zero_spatial_encoder_output = False
         self.string_to_token_dict = {}
 
         self.string_to_param_dict = nn.ParameterDict()
@@ -127,7 +128,10 @@ class EmbeddingManager(nn.Module):
             if self.max_vectors_per_token == 1:  # If there's only one vector per token, we can do a simple replacement
                 placeholder_idx = torch.where(tokenized_text == placeholder_token.to(device))
                 if self.spatial_encoder and img is not None:
-                    embedded_text[placeholder_idx] = self.spatial_encoder_model(img)[:, 0]
+                    spatial_embedding = self.spatial_encoder_model(img)
+                    if self.zero_spatial_encoder_output:
+                        spatial_embedding = torch.zeros_like(spatial_embedding)
+                    embedded_text[placeholder_idx] = spatial_embedding[:, 0]
                 else:
                     embedded_text[placeholder_idx] = placeholder_embedding
             else:  # otherwise, need to insert and keep track of changing indices
@@ -138,6 +142,8 @@ class EmbeddingManager(nn.Module):
                     max_step_tokens = self.max_vectors_per_token
                 if self.spatial_encoder and img is not None:
                     placeholder_embedding2 = self.spatial_encoder_model(img)
+                    if self.zero_spatial_encoder_output:
+                        placeholder_embedding2 = torch.zeros_like(placeholder_embedding2)
                     placeholder_embedding= torch.cat([placeholder_embedding,placeholder_embedding2],dim=1)
                     num_vectors_for_token = placeholder_embedding.shape[1]
                     # num_vectors_for_token = min(placeholder_embedding.shape[1], max_step_tokens)

@@ -1,4 +1,5 @@
 import os
+import re
 import numpy as np
 from torch.utils.data import Dataset
 import torch
@@ -6,17 +7,33 @@ import cv2
 from torchvision import transforms
 import random
 from PIL import Image
+
+
+def natural_sample_sort_key(file_name):
+    """Sort numeric and prefixed sample names without assuming a numeric prefix."""
+    return [
+        int(part) if part.isdigit() else part.lower()
+        for part in re.split(r'(\d+)', file_name)
+    ]
+
+
 class MVTecDRAEMTestDataset_partial(Dataset):
 
     def __init__(self, root_dir, resize_shape=None):
         self.root_dir = root_dir
         self.resize_shape=resize_shape
         self.images=[]
-        self.anomaly_names = os.listdir(self.root_dir)
+        self.anomaly_names = sorted(
+            name for name in os.listdir(self.root_dir)
+            if os.path.isdir(os.path.join(self.root_dir, name))
+        )
         for idx, anomaly_name in enumerate(self.anomaly_names):
             img_path=os.path.join(root_dir,anomaly_name)
-            img_files = os.listdir(img_path)
-            img_files.sort(key=lambda x: int(x[:3]))
+            img_files = [
+                file_name for file_name in os.listdir(img_path)
+                if os.path.isfile(os.path.join(img_path, file_name))
+            ]
+            img_files.sort(key=natural_sample_sort_key)
             l = len(img_files) // 3
             if anomaly_name=='good':
                 l = 0
@@ -75,7 +92,10 @@ class MVTec_Anomaly_Detection(Dataset):
         self.good_path='%s/%s/train/good'%(args.mvtec_path,sample_name)
         self.good_files=[os.path.join(self.good_path,i) for i in os.listdir(self.good_path)]
         self.root_dir = '%s/%s'%(args.generated_data_path,sample_name)
-        self.anomaly_names=os.listdir(self.root_dir)
+        self.anomaly_names=sorted(
+            name for name in os.listdir(self.root_dir)
+            if os.path.isdir(os.path.join(self.root_dir, name))
+        )
         if anomaly_id!=None:
             self.anomaly_names=self.anomaly_names[anomaly_id:anomaly_id+1]
             print('training subsets',self.anomaly_names)
@@ -83,14 +103,36 @@ class MVTec_Anomaly_Detection(Dataset):
         self.anomaly_num = l
         self.img_paths=[]
         self.mask_paths=[]
+        image_extensions={'.png','.jpg','.jpeg','.bmp','.tif','.tiff'}
         for idx,anomaly in enumerate(self.anomaly_names):
-            img_path=[]
-            mask_path=[]
-            for i in range(min(len(os.listdir(os.path.join(self.root_dir,anomaly,'mask'))),500)):
-                img_path.append(os.path.join(self.root_dir,anomaly,'image','%d.jpg'%i))
-                mask_path.append(os.path.join(self.root_dir,anomaly,'mask','%d.jpg'%i))
-            self.img_paths.append(img_path.copy())
-            self.mask_paths.append(mask_path.copy())
+            image_dir=os.path.join(self.root_dir,anomaly,'image')
+            mask_dir=os.path.join(self.root_dir,anomaly,'mask')
+            image_by_stem={}
+            mask_by_stem={}
+            for file_name in os.listdir(image_dir):
+                stem,extension=os.path.splitext(file_name)
+                if extension.lower() in image_extensions:
+                    if stem in image_by_stem:
+                        raise ValueError('duplicate image stem %s in %s'%(stem,image_dir))
+                    image_by_stem[stem]=os.path.join(image_dir,file_name)
+            for file_name in os.listdir(mask_dir):
+                stem,extension=os.path.splitext(file_name)
+                if extension.lower() in image_extensions:
+                    if stem in mask_by_stem:
+                        raise ValueError('duplicate mask stem %s in %s'%(stem,mask_dir))
+                    mask_by_stem[stem]=os.path.join(mask_dir,file_name)
+            missing_masks=sorted(set(image_by_stem)-set(mask_by_stem))
+            missing_images=sorted(set(mask_by_stem)-set(image_by_stem))
+            if missing_masks or missing_images:
+                raise FileNotFoundError(
+                    'unpaired generated files for %s: missing_masks=%s missing_images=%s'
+                    %(anomaly,missing_masks[:10],missing_images[:10])
+                )
+            paired_stems=sorted(set(image_by_stem)&set(mask_by_stem))[:500]
+            if not paired_stems:
+                raise ValueError('no paired generated images and masks in %s'%anomaly)
+            self.img_paths.append([image_by_stem[stem] for stem in paired_stems])
+            self.mask_paths.append([mask_by_stem[stem] for stem in paired_stems])
         for i in range(l):
             print(len(self.img_paths[i]),len(self.mask_paths[i]))
         self.loader=transforms.Compose([

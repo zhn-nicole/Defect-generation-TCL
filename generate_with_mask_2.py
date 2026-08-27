@@ -39,31 +39,35 @@ GENERATION_DEFAULTS = {
 
     # Model and config.  Keep this checkpoint matched with the config mode
     # (for example bgcond checkpoints require spatial_condition_mode=masked_image).
-    "checkpoint_dir": os.path.join(PROJECT_ROOT, "logs", "anomaly-abcd1800-1500-lr5e4-reg2e6-hybridpool", "checkpoints"),
+    "checkpoint_dir": os.path.join(PROJECT_ROOT, "logs", "anomaly-abcd1800-defectloss005-1000", "checkpoints"),
     "config": os.path.join(PROJECT_ROOT, "configs", "latent-diffusion", "anomalydiffusion-4090-abcd1800.yaml"),
     "base_config": DEFAULT_BASE_CONFIG,
     "actual_resume": os.path.join(PROJECT_ROOT, "models", "ldm", "text2img-large", "model.ckpt"),
 
     # Generation count / output.
     "batch_size": 1,
-    "num_samples": 1500,
+    "num_samples": 200,
+    "resume": False,
+    "max_empty_mask_skips": 1000,
     "output_root": os.path.join(PROJECT_ROOT, "generated_abcd1800_hungarian")
     if IS_CONFIGURED_SERVER else "generated_abcd1800_hungarian",
 
     # Mask-guided global assignment. Normal images are unique within each
-    # Hungarian round and may be reused in later rounds for 1500+ outputs.
+    # Hungarian round and may be reused in later rounds for larger outputs.
     "native_patch": True,
     "shuffle_defects": True,
     "seed": 23,
     "mask_root": "./generated_mask",
     "hungarian_score_size": 24,
     "hungarian_reuse_penalty": 2.0,
-    "small_sample_ratio": 0.85,
-    "medium_sample_ratio": 0.10,
-    "large_sample_ratio": 0.05,
+    "small_sample_ratio": 1.0 / 3.0,
+    "medium_sample_ratio": 1.0 / 3.0,
+    "large_sample_ratio": 1.0 / 3.0,
     "small_area_threshold": 0.005,
     "large_area_threshold": 0.029,
+    "size_bucket_mode": "quantile",
     "safe_bbox_max": 192,
+    "safe_masks_only": True,
     "local_registration": True,
     "placement_search": True,
     "placement_stride": 16,
@@ -75,6 +79,7 @@ GENERATION_DEFAULTS = {
     "ddim_eta": 0.0,
     "autocast": False,
     "low_vram": False,
+    "zero_es": False,
 
     # DefectFill-style Low-Fidelity Selection. Hungarian matching chooses the
     # normal-image/mask pair; LFS then chooses the strongest generated result
@@ -82,9 +87,10 @@ GENERATION_DEFAULTS = {
     "lfs_enabled": True,
     "lfs_candidates_small": 8,
     "lfs_candidates_medium": 4,
-    "lfs_candidates_large": 1,
+    "lfs_candidates_large": 4,
     "lfs_crop_padding": 16,
     "lfs_min_crop_size": 64,
+    "lfs_min_score": 0.05,
 }
 
 def setup_seed(seed):
@@ -151,6 +157,168 @@ def masked_lpips_scores(candidates, original, mask, lpips_model, padding=16, min
 
     scores = lpips_model(candidate_crop.contiguous(), original_crop.contiguous())
     return scores.reshape(scores.shape[0], -1).mean(dim=1)
+
+
+def _numeric_output_indices(directory, suffixes):
+    """Return numeric output stems in one generated-data directory."""
+    indices = set()
+    if not os.path.isdir(directory):
+        return indices
+    for filename in os.listdir(directory):
+        stem, suffix = os.path.splitext(filename)
+        if stem.isdigit() and suffix.lower() in suffixes:
+            indices.add(int(stem))
+    return indices
+
+
+def completed_output_count(save_dir, require_raw_image):
+    """Validate an interrupted run and return its contiguous completed count."""
+    image_suffixes = {'.jpg', '.jpeg', '.png'}
+    required = {
+        'image': _numeric_output_indices(os.path.join(save_dir, 'image'), image_suffixes),
+        'mask': _numeric_output_indices(os.path.join(save_dir, 'mask'), image_suffixes),
+        'image-mask': _numeric_output_indices(os.path.join(save_dir, 'image-mask'), image_suffixes),
+        'ori': _numeric_output_indices(os.path.join(save_dir, 'ori'), image_suffixes),
+        'recon': _numeric_output_indices(os.path.join(save_dir, 'recon'), image_suffixes),
+        'metadata': _numeric_output_indices(os.path.join(save_dir, 'metadata'), {'.json'}),
+    }
+    if require_raw_image:
+        required['raw-image'] = _numeric_output_indices(
+            os.path.join(save_dir, 'raw-image'), image_suffixes
+        )
+    all_indices = set().union(*required.values())
+    if not all_indices:
+        return 0
+    completed = set.intersection(*required.values())
+    partial = all_indices - completed
+    if partial:
+        counts = {name: len(indices) for name, indices in required.items()}
+        raise RuntimeError(
+            f"Cannot resume because partial output indices exist: {sorted(partial)[:20]}; "
+            f"directory counts={counts}"
+        )
+    expected = set(range(max(completed) + 1))
+    if completed != expected:
+        missing = sorted(expected - completed)
+        raise RuntimeError(
+            f"Cannot resume non-contiguous outputs; missing indices: {missing[:20]}"
+        )
+    return len(completed)
+
+
+def _canonical_pair_path(path):
+    return os.path.realpath(os.path.abspath(os.path.normpath(str(path))))
+
+
+def _pair_key(normal_source, mask_source):
+    return (_canonical_pair_path(normal_source), _canonical_pair_path(mask_source))
+
+
+def target_size_quotas(total_samples, ratios):
+    names = ('small', 'medium', 'large')
+    values = np.asarray([float(ratios[name]) for name in names], dtype=np.float64)
+    if np.any(values < 0) or not np.isclose(values.sum(), 1.0, atol=1e-6):
+        raise ValueError(
+            f"small/medium/large ratios must be non-negative and sum to 1, got {values.tolist()}"
+        )
+    exact = values * int(total_samples)
+    quotas = np.floor(exact).astype(np.int64)
+    remaining = int(total_samples) - int(quotas.sum())
+    order = np.argsort(-(exact - quotas), kind='stable')
+    for index in order[:remaining]:
+        quotas[index] += 1
+    return {name: int(quotas[index]) for index, name in enumerate(names)}
+
+
+def load_completed_pair_state(save_dir, completed_count):
+    used_pairs = set()
+    size_counts = {'small': 0, 'medium': 0, 'large': 0}
+    for output_index in range(completed_count):
+        metadata_path = os.path.join(save_dir, 'metadata', f'{output_index}.json')
+        with open(metadata_path, 'r', encoding='utf-8') as handle:
+            metadata = json.load(handle)
+        normal_source = metadata.get('normal_source')
+        mask_source = metadata.get('mask_source')
+        if not normal_source or not mask_source:
+            raise RuntimeError(
+                f"Cannot resume uniquely: missing normal_source/mask_source in {metadata_path}"
+            )
+        key = _pair_key(normal_source, mask_source)
+        if key in used_pairs:
+            raise RuntimeError(
+                f"Existing outputs already contain a duplicate normal+mask pair at {metadata_path}"
+            )
+        used_pairs.add(key)
+        defect_size = str(metadata.get('defect_size', 'unassigned'))
+        if defect_size not in size_counts:
+            raise RuntimeError(
+                f"Cannot restore size quota from defect_size={defect_size!r} in {metadata_path}"
+            )
+        size_counts[defect_size] += 1
+    return used_pairs, size_counts
+
+
+def record_empty_mask_skip(save_dir, pool_round, batch_index, item_index, batch):
+    def batch_value(name):
+        value = batch.get(name)
+        if value is None:
+            return None
+        try:
+            selected = value[item_index]
+        except (IndexError, KeyError, TypeError):
+            return str(value)
+        if torch.is_tensor(selected):
+            selected = selected.detach().cpu().tolist()
+        return selected
+
+    record = {
+        'pool_round': pool_round,
+        'batch_index': batch_index,
+        'item_index': item_index,
+        'reason': 'empty_defect_mask',
+        'normal_source': batch_value('source_path'),
+        'mask_source': batch_value('mask_path'),
+        'reference_defect': batch_value('reference_path'),
+    }
+    log_path = os.path.join(save_dir, 'skipped_empty_masks.jsonl')
+    with open(log_path, 'a', encoding='utf-8') as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+def record_lfs_visibility_skip(save_dir, pool_round, batch_index, item_index,
+                               batch, scores, threshold):
+    """Record a mask rejected because every LFS candidate was too weak."""
+    def batch_value(name):
+        value = batch.get(name)
+        if value is None:
+            return None
+        try:
+            selected = value[item_index]
+        except (IndexError, KeyError, TypeError):
+            return str(value)
+        if torch.is_tensor(selected):
+            selected = selected.detach().cpu().tolist()
+        return selected
+
+    record = {
+        'pool_round': pool_round,
+        'batch_index': batch_index,
+        'item_index': item_index,
+        'reason': 'lfs_below_visibility_threshold',
+        'threshold': float(threshold),
+        'best_score': float(max(scores)),
+        'lfs_scores': [float(score) for score in scores],
+        'defect_size': batch_value('defect_size'),
+        'mask_area_pixels': batch_value('mask_area_pixels'),
+        'mask_bbox_width': batch_value('mask_bbox_width'),
+        'mask_bbox_height': batch_value('mask_bbox_height'),
+        'normal_source': batch_value('source_path'),
+        'mask_source': batch_value('mask_path'),
+        'reference_defect': batch_value('reference_path'),
+    }
+    log_path = os.path.join(save_dir, 'skipped_lfs_visibility.jsonl')
+    with open(log_path, 'a', encoding='utf-8') as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + '\n')
 
 
 def load_model_from_config(config, ckpt, verbose=False):
@@ -240,6 +408,18 @@ if __name__ == "__main__":
     parser.add_argument("--batch_size", type=int, default=GENERATION_DEFAULTS["batch_size"])
     parser.add_argument("--num_samples", type=int, default=GENERATION_DEFAULTS["num_samples"])
     parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=GENERATION_DEFAULTS["resume"],
+        help="continue a contiguous interrupted run in output_root up to num_samples",
+    )
+    parser.add_argument(
+        "--max_empty_mask_skips",
+        type=int,
+        default=GENERATION_DEFAULTS["max_empty_mask_skips"],
+        help="abort only after this many empty input masks have been skipped",
+    )
+    parser.add_argument(
         "--preserve_background",
         action=argparse.BooleanOptionalAction,
         default=GENERATION_DEFAULTS["preserve_background"],
@@ -287,8 +467,23 @@ if __name__ == "__main__":
                         help="maximum full-image mask area ratio classified as small")
     parser.add_argument("--large_area_threshold", type=float, default=GENERATION_DEFAULTS["large_area_threshold"],
                         help="mask area ratios above this value are classified as large")
+    parser.add_argument(
+        "--size_bucket_mode",
+        choices=("quantile", "thresholds"),
+        default=GENERATION_DEFAULTS["size_bucket_mode"],
+        help=(
+            "quantile ranks the mask library and splits it into equal thirds; "
+            "thresholds uses the archived fixed area-ratio boundaries"
+        ),
+    )
     parser.add_argument("--safe_bbox_max", type=int, default=GENERATION_DEFAULTS["safe_bbox_max"],
                         help="maximum mask bounding-box side considered safe inside a 256 patch")
+    parser.add_argument(
+        "--safe_masks_only",
+        action=argparse.BooleanOptionalAction,
+        default=GENERATION_DEFAULTS["safe_masks_only"],
+        help="exclude masks whose bounding box exceeds --safe_bbox_max",
+    )
     parser.add_argument("--local_registration", action=argparse.BooleanOptionalAction, default=GENERATION_DEFAULTS["local_registration"],
                         help="align the mask to the selected normal image with a small translation")
     parser.add_argument("--placement_search", action=argparse.BooleanOptionalAction, default=GENERATION_DEFAULTS["placement_search"],
@@ -305,6 +500,16 @@ if __name__ == "__main__":
                         help="use CUDA autocast during generation; disabled by default to avoid fp16 artifacts")
     parser.add_argument("--low_vram", action=argparse.BooleanOptionalAction, default=GENERATION_DEFAULTS["low_vram"],
                         help="enable the project's low-VRAM mode during generation")
+    parser.add_argument(
+        "--zero_es",
+        action=argparse.BooleanOptionalAction,
+        default=GENERATION_DEFAULTS["zero_es"],
+        help="replace every spatial-encoder token with zero while preserving learned EA tokens",
+    )
+    parser.add_argument("--unet_attention_lora_ckpt", type=str, default="",
+                        help="full U-Net Attention LoRA checkpoint produced by G1")
+    parser.add_argument("--unet_attention_lora_rank", type=int, default=8)
+    parser.add_argument("--unet_attention_lora_alpha", type=float, default=16.0)
     parser.add_argument("--lfs_enabled", action=argparse.BooleanOptionalAction,
                         default=GENERATION_DEFAULTS["lfs_enabled"],
                         help="select the highest masked-region LPIPS candidate for each Hungarian pair")
@@ -318,6 +523,12 @@ if __name__ == "__main__":
                         help="pixels of normal context included around the mask for LPIPS scoring")
     parser.add_argument("--lfs_min_crop_size", type=int, default=GENERATION_DEFAULTS["lfs_min_crop_size"],
                         help="minimum short side passed to LPIPS after cropping around a tiny mask")
+    parser.add_argument(
+        "--lfs_min_score",
+        type=float,
+        default=GENERATION_DEFAULTS["lfs_min_score"],
+        help="reject the entire mask when its best masked-LPIPS candidate is below this value",
+    )
 
     # setup_seed(42)
     opt = parser.parse_args()
@@ -328,6 +539,12 @@ if __name__ == "__main__":
         parser.error("--lfs_crop_padding must be non-negative")
     if opt.lfs_min_crop_size < 1:
         parser.error("--lfs_min_crop_size must be at least 1")
+    if opt.lfs_min_score < 0:
+        parser.error("--lfs_min_score must be non-negative")
+    if opt.max_empty_mask_skips < 1:
+        parser.error("--max_empty_mask_skips must be at least 1")
+    if opt.resume and opt.batch_size != 1:
+        parser.error("--resume currently requires --batch_size 1 for exact pairing continuation")
     setup_seed(opt.seed)
     required_checkpoints = [
         os.path.join(opt.checkpoint_dir, 'spatial_encoder.pt'),
@@ -346,6 +563,8 @@ if __name__ == "__main__":
         parser.error("base generation config not found: " + opt.base_config)
     if not os.path.isfile(opt.actual_resume):
         parser.error("base checkpoint not found: " + opt.actual_resume)
+    if opt.unet_attention_lora_ckpt and not os.path.isfile(opt.unet_attention_lora_ckpt):
+        parser.error("U-Net Attention LoRA checkpoint not found: " + opt.unet_attention_lora_ckpt)
     if not os.path.isdir(opt.data_root):
         parser.error("data_root not found: " + opt.data_root)
     if IS_CONFIGURED_SERVER:
@@ -358,14 +577,18 @@ if __name__ == "__main__":
         print(f"config={opt.config}")
         print(f"output_root={opt.output_root}")
         print(f"pairing=hungarian, samples:{opt.num_samples}, score_size:{opt.hungarian_score_size}, reuse_penalty:{opt.hungarian_reuse_penalty}, shuffle:{opt.shuffle_defects}")
-        print(f"size_mix=small:{opt.small_sample_ratio}, medium:{opt.medium_sample_ratio}, large:{opt.large_sample_ratio}; thresholds:{opt.small_area_threshold}/{opt.large_area_threshold}")
+        print(
+            f"size_mix=small:{opt.small_sample_ratio}, medium:{opt.medium_sample_ratio}, "
+            f"large:{opt.large_sample_ratio}; bucket_mode:{opt.size_bucket_mode}; "
+            f"thresholds:{opt.small_area_threshold}/{opt.large_area_threshold}"
+        )
         print(f"mask_root={opt.mask_root}")
         print(f"placement_search={opt.placement_search}, placement_stride={opt.placement_stride}, local_registration={opt.local_registration}")
-        print(f"sampling=ddim_steps:{opt.ddim_steps}, ddim_eta:{opt.ddim_eta}, autocast:{opt.autocast}, low_vram:{opt.low_vram}")
+        print(f"sampling=ddim_steps:{opt.ddim_steps}, ddim_eta:{opt.ddim_eta}, autocast:{opt.autocast}, low_vram:{opt.low_vram}, zero_es:{opt.zero_es}")
         print(
             f"lfs={opt.lfs_enabled}, candidates=small:{opt.lfs_candidates_small},"
             f"medium:{opt.lfs_candidates_medium},large:{opt.lfs_candidates_large},"
-            f"crop_padding:{opt.lfs_crop_padding}"
+            f"crop_padding:{opt.lfs_crop_padding},min_score:{opt.lfs_min_score}"
         )
     config = OmegaConf.merge(
         OmegaConf.load(opt.base_config),
@@ -374,6 +597,19 @@ if __name__ == "__main__":
     model = load_model_from_config(config, opt.actual_resume)
     if opt.low_vram:
         model.enable_low_vram()
+    if opt.unet_attention_lora_ckpt:
+        # Inject on CPU first so the following model.to(device) moves the newly
+        # created adapters and the frozen base projections together.
+        model.prepare_unet_attention_lora(
+            rank=opt.unet_attention_lora_rank,
+            alpha=opt.unet_attention_lora_alpha,
+            dropout=0.0,
+            learning_rate=2e-4,
+            warmup_steps=0,
+            checkpoint_path=opt.unet_attention_lora_ckpt,
+            freeze_condition=True,
+        )
+        model.eval()
     sample_name=opt.sample_name
     anomaly_name=opt.anomaly_name
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -395,27 +631,90 @@ if __name__ == "__main__":
     ckpt = torch.load(os.path.join(opt.checkpoint_dir, 'spatial_encoder.pt'))
     model.embedding_manager.spatial_encoder_model.load_state_dict(ckpt)
     model.embedding_manager.load(os.path.join(opt.checkpoint_dir, 'embeddings.pt'))
-    dataset = Positive_sample_with_generated_mask(
-        opt.data_root, sample_name, anomaly_name, repeats=1, size=256, set='train',
-        per_image_tokens=False, native_patch=opt.native_patch,
-        local_registration=opt.local_registration,
-        shuffle_defects=opt.shuffle_defects,
-        seed=opt.seed,
-        mask_root=opt.mask_root,
-        hungarian_num_samples=opt.num_samples,
-        hungarian_score_size=opt.hungarian_score_size,
-        hungarian_reuse_penalty=opt.hungarian_reuse_penalty,
-        size_stratified_hungarian=True,
-        small_sample_ratio=opt.small_sample_ratio,
-        medium_sample_ratio=opt.medium_sample_ratio,
-        large_sample_ratio=opt.large_sample_ratio,
-        small_area_threshold=opt.small_area_threshold,
-        large_area_threshold=opt.large_area_threshold,
-        safe_bbox_max=opt.safe_bbox_max,
-        placement_search=opt.placement_search,
-        placement_stride=opt.placement_stride,
-    )
-    dataloader = DataLoader(dataset, batch_size=opt.batch_size, shuffle=False, drop_last=False, num_workers=0)
+    model.embedding_manager.zero_spatial_encoder_output = bool(opt.zero_es)
+    if opt.zero_es:
+        print("ES ablation enabled: spatial encoder tokens are replaced with zeros; EA remains active")
+    def automatic_pair_batches():
+        pair_pool_size = max(1, opt.num_samples)
+        theoretical_pool_limit = None
+        expansion_round = 0
+        while True:
+            print(
+                f"Building Hungarian pair pool round {expansion_round}: "
+                f"{pair_pool_size} assignments"
+            )
+            dataset = Positive_sample_with_generated_mask(
+                opt.data_root, sample_name, anomaly_name, repeats=1, size=256, set='train',
+                per_image_tokens=False, native_patch=opt.native_patch,
+                local_registration=opt.local_registration,
+                shuffle_defects=opt.shuffle_defects,
+                seed=opt.seed,
+                mask_root=opt.mask_root,
+                hungarian_num_samples=pair_pool_size,
+                hungarian_score_size=opt.hungarian_score_size,
+                hungarian_reuse_penalty=opt.hungarian_reuse_penalty,
+                size_stratified_hungarian=True,
+                small_sample_ratio=opt.small_sample_ratio,
+                medium_sample_ratio=opt.medium_sample_ratio,
+                large_sample_ratio=opt.large_sample_ratio,
+                small_area_threshold=opt.small_area_threshold,
+                large_area_threshold=opt.large_area_threshold,
+                size_bucket_mode=opt.size_bucket_mode,
+                safe_bbox_max=opt.safe_bbox_max,
+                safe_masks_only=opt.safe_masks_only,
+                placement_search=opt.placement_search,
+                placement_stride=opt.placement_stride,
+            )
+            if theoretical_pool_limit is None:
+                ratios = {
+                    'small': float(opt.small_sample_ratio),
+                    'medium': float(opt.medium_sample_ratio),
+                    'large': float(opt.large_sample_ratio),
+                }
+                normal_count = len(dataset.img_files)
+                mask_counts = {
+                    name: sum(
+                        record['size_bucket'] == name
+                        and (not opt.safe_masks_only or record['generation_safe'])
+                        for record in dataset.mask_size_records
+                    )
+                    for name in ratios
+                }
+                pair_capacities = {
+                    name: mask_counts[name] * normal_count for name in ratios
+                }
+                active_limits = [
+                    int(pair_capacities[name] // ratios[name])
+                    for name in ratios if ratios[name] > 0
+                ]
+                theoretical_pool_limit = max(opt.num_samples, min(active_limits))
+                requested_quotas = target_size_quotas(opt.num_samples, ratios)
+                impossible = {
+                    name: (requested_quotas[name], pair_capacities[name])
+                    for name in ratios
+                    if requested_quotas[name] > pair_capacities[name]
+                }
+                if impossible:
+                    raise RuntimeError(
+                        f"Requested size quotas exceed unique normal+mask capacity: {impossible}"
+                    )
+                print(
+                    f"Unique pair capacities by size: {pair_capacities}; "
+                    f"automatic pool limit={theoretical_pool_limit}"
+                )
+            dataloader = DataLoader(
+                dataset, batch_size=opt.batch_size, shuffle=False,
+                drop_last=False, num_workers=0
+            )
+            for batch_index, batch in enumerate(dataloader):
+                yield expansion_round, pair_pool_size, batch_index, batch
+            if pair_pool_size >= theoretical_pool_limit:
+                return
+            next_pool_size = min(theoretical_pool_limit, pair_pool_size * 2)
+            if next_pool_size <= pair_pool_size:
+                return
+            pair_pool_size = next_pool_size
+            expansion_round += 1
     if opt.output_root:
         output_root = opt.output_root
     elif opt.local_registration:
@@ -433,16 +732,110 @@ if __name__ == "__main__":
     os.makedirs(os.path.join(save_dir, 'ori'), exist_ok=True)
     os.makedirs(os.path.join(save_dir, 'recon'), exist_ok=True)
     os.makedirs(os.path.join(save_dir, 'metadata'), exist_ok=True)
-    cnt=0
+    existing_count = completed_output_count(
+        save_dir, require_raw_image=opt.preserve_background or opt.native_patch
+    )
+    if existing_count and not opt.resume:
+        raise FileExistsError(
+            f"Output directory already contains {existing_count} complete samples: {save_dir}. "
+            "Use --resume to continue or choose a new --output_root."
+        )
+    if existing_count > opt.num_samples:
+        raise ValueError(
+            f"Existing complete sample count {existing_count} exceeds --num_samples {opt.num_samples}"
+        )
+    if existing_count == opt.num_samples:
+        print(f"Generation already complete: {existing_count}/{opt.num_samples} samples in {save_dir}")
+        sys.exit(0)
+    used_pairs, accepted_size_counts = load_completed_pair_state(save_dir, existing_count)
+    requested_size_quotas = target_size_quotas(
+        opt.num_samples,
+        {
+            'small': opt.small_sample_ratio,
+            'medium': opt.medium_sample_ratio,
+            'large': opt.large_sample_ratio,
+        },
+    )
+    exceeded_quotas = {
+        name: (accepted_size_counts[name], requested_size_quotas[name])
+        for name in requested_size_quotas
+        if accepted_size_counts[name] > requested_size_quotas[name]
+    }
+    if exceeded_quotas:
+        raise RuntimeError(
+            f"Existing outputs already exceed requested size quotas: {exceeded_quotas}. "
+            "Resume with the original sampling ratios."
+        )
+    cnt = existing_count
+    empty_mask_skip_count = 0
+    duplicate_pair_skip_count = 0
+    filled_quota_skip_count = 0
+    lfs_visibility_skip_count = 0
+    rejected_mask_sources = set()
+    if opt.resume:
+        print(
+            f"Resuming {save_dir}: {existing_count}/{opt.num_samples} complete; "
+            f"used_unique_pairs={len(used_pairs)}, size_counts={accepted_size_counts}, "
+            f"target_quotas={requested_size_quotas}."
+        )
     with torch.no_grad():
-        for epoch in range(1000):
-            for idx, batch in enumerate(dataloader):
+        for expansion_round, pair_pool_size, idx, batch in automatic_pair_batches():
                 if cnt >= opt.num_samples:
-                    exit()
+                    print(f"Generation complete: {cnt}/{opt.num_samples} samples in {save_dir}")
+                    sys.exit(0)
                 with model.ema_scope():
                     mask=batch['mask'].cpu()
                     ori_images=batch['image'].permute(0,3,1,2)
+                    nonempty_items = [
+                        item_index
+                        for item_index in range(len(mask))
+                        if bool(torch.any(mask[item_index] > 0.5))
+                    ]
+                    empty_items = sorted(set(range(len(mask))) - set(nonempty_items))
+                    for item_index in empty_items:
+                        empty_mask_skip_count += 1
+                        record_empty_mask_skip(
+                            save_dir, expansion_round, idx, item_index, batch
+                        )
+                        print(
+                            f"WARNING: skipped empty defect mask at pool_round={expansion_round}, "
+                            f"batch={idx}, "
+                            f"item={item_index}; total_empty_skips={empty_mask_skip_count}"
+                        )
+                    if empty_mask_skip_count > opt.max_empty_mask_skips:
+                        raise RuntimeError(
+                            f"Exceeded --max_empty_mask_skips={opt.max_empty_mask_skips}; "
+                            f"see {os.path.join(save_dir, 'skipped_empty_masks.jsonl')}"
+                        )
+                    if not nonempty_items:
+                        continue
                     defect_sizes = batch.get('defect_size', ['unassigned'] * len(mask))
+                    pair_keys_by_item = {}
+                    eligible_items = []
+                    pending_pair_keys = set()
+                    pending_size_counts = dict(accepted_size_counts)
+                    for item_index in nonempty_items:
+                        normal_source = batch.get('source_path', [''])[item_index]
+                        mask_source = batch.get('mask_path', [''])[item_index]
+                        canonical_mask_source = _canonical_pair_path(mask_source)
+                        if canonical_mask_source in rejected_mask_sources:
+                            continue
+                        key = _pair_key(normal_source, mask_source)
+                        pair_keys_by_item[item_index] = key
+                        if key in used_pairs or key in pending_pair_keys:
+                            duplicate_pair_skip_count += 1
+                            continue
+                        defect_size = str(defect_sizes[item_index])
+                        if defect_size not in requested_size_quotas:
+                            raise RuntimeError(f"Unexpected defect_size={defect_size!r}")
+                        if pending_size_counts[defect_size] >= requested_size_quotas[defect_size]:
+                            filled_quota_skip_count += 1
+                            continue
+                        eligible_items.append(item_index)
+                        pending_pair_keys.add(key)
+                        pending_size_counts[defect_size] += 1
+                    if not eligible_items:
+                        continue
                     candidate_counts = [lfs_candidate_count(size, opt) for size in defect_sizes]
                     max_candidate_count = max(candidate_counts)
                     candidate_runs = []
@@ -465,12 +858,12 @@ if __name__ == "__main__":
                         candidate_runs.append(images['samples_inpainting'].detach().cpu())
                         if recon_image is None:
                             recon_image = images['reconstruction'].detach().cpu()
-                    for i in range(len(mask)):
+                    for i in eligible_items:
                         candidate_count = candidate_counts[i]
                         candidates = torch.stack(
                             [candidate_runs[j][i] for j in range(candidate_count)], dim=0
                         )
-                        if opt.lfs_enabled and candidate_count > 1:
+                        if opt.lfs_enabled:
                             lfs_scores_tensor = masked_lpips_scores(
                                 candidates.to(device),
                                 ori_images[i].to(device),
@@ -486,6 +879,29 @@ if __name__ == "__main__":
                             selected_candidate = 0
                             lfs_scores = None
                             selected_lfs_score = None
+                        if (
+                            opt.lfs_enabled
+                            and selected_lfs_score < opt.lfs_min_score
+                        ):
+                            mask_source = batch.get('mask_path', [''])[i]
+                            rejected_mask_sources.add(_canonical_pair_path(mask_source))
+                            lfs_visibility_skip_count += 1
+                            record_lfs_visibility_skip(
+                                save_dir,
+                                expansion_round,
+                                idx,
+                                i,
+                                batch,
+                                lfs_scores,
+                                opt.lfs_min_score,
+                            )
+                            print(
+                                f"WARNING: rejected low-visibility mask {mask_source}: "
+                                f"best_lfs={selected_lfs_score:.6f} < "
+                                f"threshold={opt.lfs_min_score:.6f}; "
+                                f"total_lfs_rejections={lfs_visibility_skip_count}"
+                            )
+                            continue
                         generated = candidates[selected_candidate]
                         if opt.preserve_background or opt.native_patch:
                             # Diffusion/VAE reconstruction can change the whole image slightly.
@@ -547,6 +963,7 @@ if __name__ == "__main__":
                             'mask_bbox_width': int(batch.get('mask_bbox_width', torch.tensor([-1]))[i]),
                             'mask_bbox_height': int(batch.get('mask_bbox_height', torch.tensor([-1]))[i]),
                             'generation_safe': bool(batch.get('generation_safe', torch.tensor([False]))[i]),
+                            'zero_es': bool(opt.zero_es),
                             'lfs_enabled': opt.lfs_enabled,
                             'lfs_metric': 'masked_lpips' if opt.lfs_enabled else None,
                             'lfs_candidate_count': candidate_count,
@@ -555,12 +972,27 @@ if __name__ == "__main__":
                             'lfs_scores': lfs_scores,
                             'lfs_crop_padding': opt.lfs_crop_padding,
                             'lfs_min_crop_size': opt.lfs_min_crop_size,
+                            'unique_pair_enforced': True,
+                            'pair_pool_size': pair_pool_size,
                         }
                         with open(os.path.join(save_dir, 'metadata', '%d.json' % cnt), 'w', encoding='utf-8') as f:
                             json.dump(metadata, f, ensure_ascii=False, indent=2)
+                        used_pairs.add(pair_keys_by_item[i])
+                        accepted_size_counts[str(defect_sizes[i])] += 1
                         cnt+=1
                         if cnt >= opt.num_samples:
                             break
+
+    if cnt < opt.num_samples:
+        raise RuntimeError(
+            f"All theoretically available Hungarian pair pools were exhausted at "
+            f"{cnt}/{opt.num_samples} unique outputs. "
+            f"size_counts={accepted_size_counts}, target_quotas={requested_size_quotas}, "
+            f"empty_mask_skips={empty_mask_skip_count}, "
+            f"duplicate_pair_skips={duplicate_pair_skip_count}, "
+            f"filled_quota_skips={filled_quota_skip_count}, "
+            f"lfs_visibility_skips={lfs_visibility_skip_count}."
+        )
 
 #python generate_with_mask.py --sample_name=screw --anomaly_name=thread_side --adaptive_mask
 #python generate_with_mask.py --sample_name=wood --anomaly_name=color --adaptive_mask

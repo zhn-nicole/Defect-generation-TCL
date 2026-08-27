@@ -57,7 +57,7 @@ def train_on_device(obj_names, args):
 
         criterion = nn.CrossEntropyLoss()
         dataloader = DataLoader(dataset, batch_size=args.bs,
-                                shuffle=True, num_workers=16)
+                                shuffle=True, num_workers=args.num_workers)
         max_acc=0
         for epoch in range(args.epochs):
             model.train()
@@ -90,6 +90,7 @@ if __name__=="__main__":
     parser.add_argument('--bs', action='store', type=int, default=8)
     parser.add_argument('--lr', action='store', type=float, default=0.0001)
     parser.add_argument('--epochs', action='store', type=int, default=30)
+    parser.add_argument('--num_workers', type=int, default=0)
     parser.add_argument(
         "--reverse",
         action="store_true", default=False,
